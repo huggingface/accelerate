@@ -110,7 +110,7 @@ from torchao.float8 import Float8LinearConfig
 fsdp2_plugin = FullyShardedDataParallelPlugin(
   fsdp_version=2,
   cpu_ram_efficient_loading=False, # CPU RAM efficient loading CANNOT work with fp8 torchao
-  fsdp_auto_wrap_policy="TRANSFORMER_BASED_WRAP",
+  auto_wrap_policy="TRANSFORMER_BASED_WRAP",
 )
 dynamo_plugin = TorchDynamoPlugin(
   backend="inductor",
