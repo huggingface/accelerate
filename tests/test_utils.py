@@ -66,6 +66,7 @@ from accelerate.utils import (
     save,
     send_to_device,
 )
+from accelerate.utils.environment import get_int_from_env
 from accelerate.utils.operations import is_namedtuple
 
 
@@ -145,6 +146,12 @@ class UtilsTester(unittest.TestCase):
             assert get_physical_cpu_count() == 8
         with patch("psutil.cpu_count", return_value=None):
             assert get_physical_cpu_count() == 1
+
+    def test_get_int_from_env_skips_invalid_values(self):
+        with patch_environment(ACCELERATE_TEST_RANK="", ACCELERATE_TEST_PMI_RANK="3"):
+            assert get_int_from_env(["ACCELERATE_TEST_RANK", "ACCELERATE_TEST_PMI_RANK"], 0) == 3
+        with patch_environment(ACCELERATE_TEST_RANK="not-a-number"):
+            assert get_int_from_env(["ACCELERATE_TEST_RANK"], 7) == 7
 
     def test_patch_environment(self):
         with patch_environment(aa=1, BB=2):
