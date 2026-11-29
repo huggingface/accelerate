@@ -18,7 +18,7 @@ import weakref
 import pytest
 import torch
 from parameterized import parameterized
-from torch.utils.data import BatchSampler, DataLoader, IterableDataset
+from torch.utils.data import BatchSampler, DataLoader, IterableDataset, SubsetRandomSampler, WeightedRandomSampler
 
 from accelerate import Accelerator, PartialState
 from accelerate.data_loader import (
@@ -630,6 +630,77 @@ class DataLoaderTester(AccelerateTestCase):
 
         assert [batch.tolist() for batch in resumed] == [[4, 5]]
         assert resumed.remainder == -1
+
+    def _gathered_from_shards(self, dataloaders):
+        batches = [[batch.tolist() for batch in dataloader] for dataloader in dataloaders]
+        gathered = []
+        for index, process_batches in enumerate(zip(*batches)):
+            combined = [item for process_batch in process_batches for item in process_batch]
+            if index == len(batches[0]) - 1 and dataloaders[0].remainder > 0:
+                combined = combined[: dataloaders[0].remainder]
+            gathered.extend(combined)
+        return gathered
+
+    def test_sized_sampler_remainder_single_process(self):
+        sampler = SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42))
+        dataloader = prepare_data_loader(
+            DataLoader(range(21), batch_size=4, sampler=sampler), num_processes=1, process_index=0
+        )
+        gathered = self._gathered_from_shards([dataloader])
+
+        assert dataloader.remainder == 2
+        assert gathered == [2, 6, 1, 8, 4, 5, 0, 9, 3, 7]
+
+    def test_sized_sampler_remainder_two_processes(self):
+        def make_loader(process_index):
+            sampler = SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42))
+            return prepare_data_loader(
+                DataLoader(range(21), batch_size=4, sampler=sampler),
+                num_processes=2,
+                process_index=process_index,
+            )
+
+        dataloaders = [make_loader(index) for index in range(2)]
+        gathered = self._gathered_from_shards(dataloaders)
+
+        assert [dataloader.remainder for dataloader in dataloaders] == [2, 2]
+        assert gathered == [2, 6, 1, 8, 4, 5, 0, 9, 3, 7]
+
+    def test_sized_sampler_remainder_preserves_replacement_duplicates(self):
+        sampler = WeightedRandomSampler([1.0] * 5, 14, replacement=True, generator=torch.Generator().manual_seed(0))
+        dataloader = prepare_data_loader(
+            DataLoader(range(5), batch_size=4, sampler=sampler), num_processes=1, process_index=0
+        )
+        gathered = self._gathered_from_shards([dataloader])
+
+        assert dataloader.remainder == 2
+        assert len(gathered) == 14
+        assert len(set(gathered)) < len(gathered)
+
+    def test_batch_sampler_without_index_sampler_uses_dataset_length(self):
+        """A custom batch sampler whose __len__ counts batches must not trim the gather."""
+
+        class TwoBatchSampler(torch.utils.data.Sampler):
+            def __init__(self):
+                self.batches = [[0, 1, 2, 3], [4, 5, 6, 7]]
+                self.batch_size = 4
+                self.num_processes = 1
+
+            def __iter__(self):
+                return iter(self.batches)
+
+            def __len__(self):
+                return len(self.batches)  # counts batches, not examples
+
+        dataloader = prepare_data_loader(
+            DataLoader(list(range(8)), batch_sampler=TwoBatchSampler()),
+            num_processes=1,
+            process_index=0,
+        )
+        gathered = self._gathered_from_shards([dataloader])
+
+        assert dataloader.remainder == 0
+        assert gathered == list(range(8))
 
     def test_end_of_dataloader(self):
         dataloader = DataLoaderShard(list(range(16)), batch_size=4)

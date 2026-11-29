@@ -361,6 +361,35 @@ class IterableDatasetShard(IterableDataset):
                 yield current_batch[i]
 
 
+def _sized_sampler_length(dataloader):
+    """Return the length of a sampler over individual examples, or None.
+
+    ``BatchSampler.__len__`` counts batches, not examples, so it must be
+    unwrapped. A custom ``batch_sampler`` whose ``__len__`` counts batches and
+    which exposes no individual-index sampler cannot tell us the example count;
+    return None so the caller falls back to the dataset length.
+    """
+    batch_sampler = getattr(dataloader, "batch_sampler", None)
+    sampler = batch_sampler if batch_sampler is not None else getattr(dataloader, "sampler", None)
+    if sampler is None:
+        return None
+    if batch_sampler is not None and not isinstance(sampler, BatchSampler) and not hasattr(sampler, "batch_sampler"):
+        return None
+    while hasattr(sampler, "batch_sampler") or isinstance(sampler, BatchSampler):
+        # Sharded wrappers (e.g. BatchSamplerShard) subclass BatchSampler but
+        # expose their inner sampler as `.batch_sampler`, so unwrap that first.
+        if hasattr(sampler, "batch_sampler"):
+            sampler = sampler.batch_sampler
+        else:
+            sampler = sampler.sampler
+        if sampler is None:
+            return None
+    try:
+        return len(sampler)
+    except (TypeError, NotImplementedError):
+        return None
+
+
 class DataLoaderStateMixin:
     """
     Mixin class that adds a state to a `DataLoader` to keep track of the status inside the dataloader such as at the
@@ -395,7 +424,9 @@ class DataLoaderStateMixin:
         self.reset()
         with suppress(Exception):
             if not self._drop_last:
-                length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
+                length = _sized_sampler_length(self)
+                if length is None:
+                    length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
                 self.remainder = length % self.total_batch_size
         self.gradient_state._add_dataloader(self)
 
@@ -566,9 +597,9 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
     def __iter__(self):
         if self.rng_types is not None:
             synchronize_rng_states(self.rng_types, self.synchronized_generator)
+        self.set_epoch(self.iteration)
         self.begin()
 
-        self.set_epoch(self.iteration)
         dataloader_iter = self.base_dataloader.__iter__()
         # We iterate one batch ahead to check when we are at the end
         try:
