@@ -362,18 +362,28 @@ class IterableDatasetShard(IterableDataset):
 
 
 def _sized_sampler_length(dataloader):
-    """Return the length of the innermost sized sampler, or None when none is usable."""
-    sampler = getattr(dataloader, "sampler", None)
-    if not isinstance(sampler, BatchSampler):
-        sampler = getattr(dataloader, "batch_sampler", None)
-    while hasattr(sampler, "batch_sampler"):
-        sampler = sampler.batch_sampler
-    if isinstance(sampler, BatchSampler):
-        sampler = sampler.sampler
-        while hasattr(sampler, "batch_sampler"):
-            sampler = sampler.batch_sampler
+    """Return the length of a sampler over individual examples, or None.
+
+    ``BatchSampler.__len__`` counts batches, not examples, so it must be
+    unwrapped. A custom ``batch_sampler`` whose ``__len__`` counts batches and
+    which exposes no individual-index sampler cannot tell us the example count;
+    return None so the caller falls back to the dataset length.
+    """
+    batch_sampler = getattr(dataloader, "batch_sampler", None)
+    sampler = batch_sampler if batch_sampler is not None else getattr(dataloader, "sampler", None)
     if sampler is None:
         return None
+    if batch_sampler is not None and not isinstance(sampler, BatchSampler) and not hasattr(sampler, "batch_sampler"):
+        return None
+    while hasattr(sampler, "batch_sampler") or isinstance(sampler, BatchSampler):
+        # Sharded wrappers (e.g. BatchSamplerShard) subclass BatchSampler but
+        # expose their inner sampler as `.batch_sampler`, so unwrap that first.
+        if hasattr(sampler, "batch_sampler"):
+            sampler = sampler.batch_sampler
+        else:
+            sampler = sampler.sampler
+        if sampler is None:
+            return None
     try:
         return len(sampler)
     except (TypeError, NotImplementedError):
