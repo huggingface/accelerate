@@ -158,13 +158,26 @@ class MemoryTest(unittest.TestCase):
             assert "`f(arg1='hello', arg2='world')" in cm.exception.args[0]
 
     def test_any_other_error(self):
-        @find_executable_batch_size(starting_batch_size=16)
-        def mock_training_loop_function(batch_size):
-            raise ValueError("Oops, we had an error!")
+        for error in (
+            ValueError("Oops, we had an error!"),
+            RuntimeError("Oops, we had an error!"),
+            RuntimeError(42),
+            RuntimeError(None),
+            RuntimeError(b"CUDA out of memory."),
+            RuntimeError([" out of memory."]),
+        ):
+            with self.subTest(error=error):
+                batch_sizes = []
 
-        with self.assertRaises(ValueError) as cm:
-            mock_training_loop_function()
-            assert "Oops, we had an error!" in cm.exception.args[0]
+                @find_executable_batch_size(starting_batch_size=16, reduce_batch_size_fn=lambda: 0)
+                def mock_training_loop_function(batch_size):
+                    batch_sizes.append(batch_size)
+                    raise error
+
+                with self.assertRaises(type(error)) as cm:
+                    mock_training_loop_function()
+                assert cm.exception is error
+                assert batch_sizes == [16]
 
     @require_non_cpu
     @require_non_torch_xla
