@@ -651,7 +651,7 @@ def test_split_between_processes_dataset(datasets_Dataset):
     odd_data = datasets_Dataset.from_list([dict(k=v) for v in range(2 * state.num_processes - 1)])
     even_data = datasets_Dataset.from_list([dict(k=v) for v in range(2 * state.num_processes)])
 
-    for data in [odd_data, even_data]:
+    for data in [odd_data, even_data, datasets_Dataset.from_dict({"k": []})]:
         expected_output = data["k"]
 
         with state.split_between_processes(data, apply_padding=True) as results:
@@ -660,8 +660,8 @@ def test_split_between_processes_dataset(datasets_Dataset):
                     f"Single process did not receive all items. Process index: {state.process_index}; Length: {len(results)}"
                 )
             else:
-                assert len(results) == 2, (
-                    f"Each process did not have two items. Process index: {state.process_index}; Length: {len(results)}"
+                assert len(results) == math.ceil(len(data) / state.num_processes), (
+                    f"Process {state.process_index} received an unexpected number of items: {len(results)}"
                 )
 
             results_per_process = []
@@ -687,7 +687,7 @@ def test_split_between_processes_list():
 
     even_data = list(range(0, (2 * state.num_processes)))
     odd_data = list(range(0, (2 * state.num_processes) - 1))
-    for data in [odd_data, even_data]:
+    for data in [odd_data, even_data, []]:
         expected_output = data
 
         with state.split_between_processes(data, apply_padding=True) as results:
@@ -713,7 +713,7 @@ def test_split_between_processes_tuple():
     state = AcceleratorState()
     even_data = tuple(range(0, (2 * state.num_processes)))
     odd_data = tuple(range(0, (2 * state.num_processes) - 1))
-    for data in [even_data, odd_data]:
+    for data in [even_data, odd_data, ()]:
         expected_output = list(data)
 
         with state.split_between_processes(data, apply_padding=True) as results:
@@ -736,6 +736,13 @@ def test_split_between_processes_tuple():
 
 def test_split_between_processes_nested_dict():
     state = AcceleratorState()
+    for data in [{}, {"a": [], "b": (), "c": torch.empty((0, 2))}]:
+        for apply_padding in (False, True):
+            with state.split_between_processes(data, apply_padding=apply_padding) as results:
+                assert isinstance(results, dict)
+                assert results.keys() == data.keys()
+                assert all(len(value) == 0 for value in results.values())
+
     a = [1, 2, 3, 4, 5, 6, 7, 8]
     b = ["a", "b", "c", "d", "e", "f", "g", "h"]
     c = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8])
@@ -786,7 +793,7 @@ def test_split_between_processes_tensor():
 
     even_data = torch.tensor([[i] for i in range(2 * state.num_processes)]).to(state.device)
     odd_data = torch.tensor([[i] for i in range(2 * state.num_processes - 1)]).to(state.device)
-    for data in [even_data, odd_data]:
+    for data in [even_data, odd_data, even_data[:0]]:
         expected_output = [torch.tensor(i) for i in data.tolist()]
 
         with state.split_between_processes(data, apply_padding=True) as results:
