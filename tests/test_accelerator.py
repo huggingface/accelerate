@@ -16,6 +16,7 @@ import json
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from unittest import skip, skipIf
 from unittest.mock import patch
 
@@ -327,6 +328,35 @@ class AcceleratorTester(AccelerateTestCase):
             output = model(inputs)
 
         assert torch.allclose(expected, output, atol=1e-5)
+
+    @parameterized.expand(itertools.product([True, False], [100, "10GB"]))
+    def test_save_model_after_changing_serialization(self, use_safetensors, max_shard_size):
+        accelerator = Accelerator(cpu=True)
+        model = ModelForTest()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            accelerator.save_model(model, directory, max_shard_size=max_shard_size, safe_serialization=use_safetensors)
+            previous_weights = set(directory.iterdir())
+            unrelated = [
+                directory / "pytorch_model_backup-00001-of-00002.bin",
+                directory / "pytorch_model-00001-of-12345.bin",
+                directory / "model-00001-of-12345.safetensors",
+                directory / "adapter_model.safetensors",
+            ]
+            for path in unrelated:
+                path.write_bytes(b"keep")
+            with torch.no_grad():
+                for parameter in model.parameters():
+                    parameter.fill_(42)
+            accelerator.save_model(
+                model, directory, max_shard_size=max_shard_size, safe_serialization=not use_safetensors
+            )
+
+            loaded = ModelForTest()
+            load_checkpoint_in_model(loaded, directory)
+            torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+            assert previous_weights.isdisjoint(directory.iterdir())
+            assert all(path.read_bytes() == b"keep" for path in unrelated)
 
     @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
     def test_save_model_offload(self, use_safetensors):

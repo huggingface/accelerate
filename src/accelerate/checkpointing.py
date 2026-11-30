@@ -167,6 +167,17 @@ def save_accelerator_state(
     output_states_file = output_dir.joinpath(states_name)
     torch.save(states, output_states_file)
     logger.info(f"Random states saved in {output_states_file}")
+
+    state = PartialState()
+    is_writer = state.is_local_main_process if save_on_each_node else state.is_main_process
+    if is_writer:
+        # Keep the previous weights until the accelerator state has been written.
+        previous_weights_name = WEIGHTS_NAME if safe_serialization else SAFE_WEIGHTS_NAME
+        for i in range(len(model_states)):
+            filename = previous_weights_name.replace(".", f"_{i}.") if i > 0 else previous_weights_name
+            path = output_dir.joinpath(filename)
+            if path.is_file():
+                path.unlink(missing_ok=True)
     return output_dir
 
 

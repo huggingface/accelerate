@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 import torch
@@ -102,6 +103,42 @@ def parameterized_custom_name_func(func, param_num, param):
 
 @parameterized_class(("use_safetensors",), [[True], [False]], class_name_func=parameterized_custom_name_func)
 class CheckpointTest(AccelerateTestCase):
+    def test_save_state_after_changing_serialization(self):
+        accelerator = Accelerator(cpu=True)
+        models = accelerator.prepare(nn.Linear(2, 2), nn.Linear(2, 1))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            accelerator.save_state(directory, safe_serialization=self.use_safetensors)
+            previous_weights = (
+                ("model.safetensors", "model_1.safetensors")
+                if self.use_safetensors
+                else ("pytorch_model.bin", "pytorch_model_1.bin")
+            )
+            unrelated = [
+                directory / "model_backup.safetensors",
+                directory / "pytorch_model-00001-of-00002.bin",
+                directory / "model-00001-of-00002.safetensors",
+                directory / "adapter_model.safetensors",
+            ]
+            for path in unrelated:
+                path.write_bytes(b"keep")
+            with torch.no_grad():
+                for value, model in enumerate(models, start=1):
+                    for parameter in model.parameters():
+                        parameter.fill_(value)
+            accelerator.save_state(directory, safe_serialization=not self.use_safetensors)
+            with torch.no_grad():
+                for model in models:
+                    for parameter in model.parameters():
+                        parameter.zero_()
+
+            accelerator.load_state(directory)
+            for value, model in enumerate(models, start=1):
+                for parameter in model.parameters():
+                    torch.testing.assert_close(parameter, torch.full_like(parameter, value))
+            assert all(not (directory / filename).exists() for filename in previous_weights)
+            assert all(path.read_bytes() == b"keep" for path in unrelated)
+
     def test_rng_state_restored(self):
         accelerator = Accelerator()
         devices = [accelerator.device]
