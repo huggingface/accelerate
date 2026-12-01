@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from accelerate.big_modeling import (
@@ -802,6 +803,22 @@ class BigModelingTester(unittest.TestCase):
             dispatch_model(model, device_map, offload_dir=tmp_dir)
             output = model(x)
             torch.testing.assert_close(expected, output.cpu(), atol=ATOL, rtol=RTOL)
+
+    def test_dispatch_model_safetensors_offload_with_torch_device(self):
+        model = nn.Sequential(nn.Linear(2, 1, bias=False))
+        x = torch.ones(1, 2)
+        with TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "model.safetensors")
+            save_file(model.state_dict(), path)
+            offload_index = {"0.weight": {"safetensors_file": path}}
+
+            device_map = {"0": "disk"}
+            reference = dispatch_model(
+                copy.deepcopy(model), device_map, main_device="cpu", offload_index=offload_index
+            )
+            dispatch_model(model, device_map, main_device=torch.device("cpu"), offload_index=offload_index)
+
+            torch.testing.assert_close(model(x), reference(x))
 
     @require_non_cpu
     def test_dispatch_model_with_accelerator(self):
