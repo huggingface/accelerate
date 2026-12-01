@@ -74,3 +74,8 @@ class SageMakerLaunch(unittest.TestCase):
 
         with pytest.raises(ValueError):
             _convert_nargs_to_dict(MockLaunchConfig.fail_training_script_args)
+
+    def test_args_convert_negative_numbers(self):
+        converted_args = _convert_nargs_to_dict(["--seed", "-1", "--learning-rate-offset", "-5e-5"])
+
+        assert converted_args == {"seed": -1, "learning_rate_offset": -5e-5}
