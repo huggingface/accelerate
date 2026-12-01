@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 
 from accelerate.utils import (
     OffloadedWeightsLoader,
@@ -114,6 +115,16 @@ class OffloadTester(unittest.TestCase):
             assert sorted(weight_map) == sorted(state_dict.keys())
             for key, param in state_dict.items():
                 assert torch.allclose(param, weight_map[key])
+
+    def test_offload_weights_loader_safetensors_with_torch_device(self):
+        weight = torch.ones(2, 3)
+        with TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "model.safetensors")
+            save_file({"weight": weight}, path)
+            index = {"weight": {"safetensors_file": path}}
+            weight_map = OffloadedWeightsLoader(index=index, device=torch.device("cpu"))
+
+            torch.testing.assert_close(weight_map["weight"], weight)
 
     def test_extract_submodules_state_dict(self):
         state_dict = {"a.1": 0, "a.10": 1, "a.2": 2}
