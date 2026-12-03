@@ -524,6 +524,14 @@ class DataLoaderTester(AccelerateTestCase):
         for d in dataloader:
             assert isinstance(d, torch.Tensor)
 
+    @parameterized.expand([(0, False), (3, True)])
+    def test_iterable_dataset_without_full_batch(self, num_samples, drop_last):
+        # Like a plain DataLoader, the dispatcher yields nothing when the data holds no complete batch.
+        accelerator = Accelerator()
+        dataloader = DataLoader(SimpleIterableDataset(num_samples), batch_size=4, drop_last=drop_last)
+        assert list(accelerator.prepare_data_loader(dataloader)) == []
+        assert not accelerator.gradient_state.in_dataloader
+
     def test_iterable_dataset_with_non_tensor_samples(self):
         dataset = SimpleIterableDataset(10)
 
