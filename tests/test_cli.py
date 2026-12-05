@@ -15,6 +15,7 @@
 import os
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
@@ -32,6 +33,7 @@ from accelerate.commands.to_fsdp2 import (
 )
 from accelerate.commands.tpu import tpu_command_launcher, tpu_command_parser
 from accelerate.test_utils.testing import (
+    SubprocessCallException,
     capture_call_output,
     path_in_accelerate_package,
     require_multi_device,
@@ -275,6 +277,16 @@ class LaunchArgTester(unittest.TestCase):
                     assert help_return.count(bad_arg) == 1, f"Found {bad_arg} in `accelerate launch -h`"
                 else:
                     assert bad_arg not in help_return, f"Found {bad_arg} in `accelerate launch -h`"
+
+
+class ConfigUpdateTester(unittest.TestCase):
+    def test_missing_default_config(self):
+        with TemporaryDirectory() as hf_home:
+            env = {**os.environ, "HF_HOME": hf_home}
+            with self.assertRaisesRegex(SubprocessCallException, "Run `accelerate config`") as error:
+                run_command(["accelerate", "config", "update"], env=env)
+
+            self.assertIn(str(Path(hf_home) / "accelerate" / "default_config.yaml"), str(error.exception))
 
 
 class ClusterConfigTester(unittest.TestCase):

@@ -28,8 +28,13 @@ def update_config(args):
     Update an existing config file with the latest defaults while maintaining the old configuration.
     """
     config_file = args.config_file
-    if config_file is None and Path(default_config_file).exists():
+    if config_file is None:
         config_file = default_config_file
+        if not Path(config_file).is_file():
+            raise ValueError(
+                f"No default Accelerate configuration file found at {config_file}. "
+                "Run `accelerate config` to create one, or pass an existing file with `--config_file`."
+            )
     elif not Path(config_file).exists():
         raise ValueError(f"The passed config file located at {config_file} doesn't exist.")
     config = load_config_from_file(config_file)
