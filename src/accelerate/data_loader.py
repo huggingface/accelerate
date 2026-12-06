@@ -375,13 +375,19 @@ def _sized_sampler_length(dataloader):
         return None
     if batch_sampler is not None and not isinstance(sampler, BatchSampler) and not hasattr(sampler, "batch_sampler"):
         return None
-    while hasattr(sampler, "batch_sampler") or isinstance(sampler, BatchSampler):
-        # Sharded wrappers (e.g. BatchSamplerShard) subclass BatchSampler but
-        # expose their inner sampler as `.batch_sampler`, so unwrap that first.
-        if hasattr(sampler, "batch_sampler"):
-            sampler = sampler.batch_sampler
-        else:
-            sampler = sampler.sampler
+    while hasattr(sampler, "batch_sampler"):
+        # Sharded wrappers (e.g. BatchSamplerShard) expose their inner sampler as
+        # `.batch_sampler`. A custom batch sampler reached this way still counts
+        # batches, not examples, unless it is itself a BatchSampler wrapping a
+        # per-example sampler.
+        inner = sampler.batch_sampler
+        if inner is None:
+            return None
+        if not isinstance(inner, BatchSampler) and not hasattr(inner, "batch_sampler"):
+            return None
+        sampler = inner
+    while isinstance(sampler, BatchSampler):
+        sampler = sampler.sampler
         if sampler is None:
             return None
     try:

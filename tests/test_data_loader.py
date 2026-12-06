@@ -702,6 +702,34 @@ class DataLoaderTester(AccelerateTestCase):
         assert dataloader.remainder == 0
         assert gathered == list(range(8))
 
+    def test_batch_sampler_without_index_sampler_two_processes_uses_dataset_length(self):
+        """A BatchSamplerShard wrapping a custom batch sampler must not trim the gather."""
+
+        class TwoBatchSampler(torch.utils.data.Sampler):
+            def __init__(self):
+                self.batches = [[0, 1, 2, 3], [4, 5, 6, 7]]
+                self.batch_size = 4
+                self.num_processes = 1
+
+            def __iter__(self):
+                return iter(self.batches)
+
+            def __len__(self):
+                return len(self.batches)  # counts batches, not examples
+
+        def make_loader(process_index):
+            return prepare_data_loader(
+                DataLoader(list(range(8)), batch_sampler=TwoBatchSampler()),
+                num_processes=2,
+                process_index=process_index,
+            )
+
+        dataloaders = [make_loader(index) for index in range(2)]
+        gathered = self._gathered_from_shards(dataloaders)
+
+        assert [dataloader.remainder for dataloader in dataloaders] == [0, 0]
+        assert gathered == list(range(8))
+
     def test_end_of_dataloader(self):
         dataloader = DataLoaderShard(list(range(16)), batch_size=4)
         for idx, _ in enumerate(dataloader):
