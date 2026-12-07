@@ -174,6 +174,9 @@ class OffloadedWeightsLoader(Mapping):
         weight_info = self.index[key]
         if weight_info.get("safetensors_file") is not None:
             device = "cpu" if self.device is None else self.device
+            if isinstance(device, torch.device) and device.type == "cpu":
+                # safetensors only accepts "cpu", not an indexed device like "cpu:0"
+                device = "cpu"
             safetensors_device = str(device) if isinstance(device, torch.device) else device
             tensor = None
             try:

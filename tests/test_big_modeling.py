@@ -816,9 +816,13 @@ class BigModelingTester(unittest.TestCase):
             reference = dispatch_model(
                 copy.deepcopy(model), device_map, main_device="cpu", offload_index=offload_index
             )
-            dispatch_model(model, device_map, main_device=torch.device("cpu"), offload_index=offload_index)
-
-            torch.testing.assert_close(model(x), reference(x))
+            for main_device in [torch.device("cpu"), torch.device("cpu", 0)]:
+                dispatched = dispatch_model(
+                    copy.deepcopy(model), device_map, main_device=main_device, offload_index=offload_index
+                )
+                # A second pass makes sure the model still works after the post-forward hook ran.
+                torch.testing.assert_close(dispatched(x), reference(x))
+                torch.testing.assert_close(dispatched(x), reference(x))
 
     @require_non_cpu
     def test_dispatch_model_with_accelerator(self):

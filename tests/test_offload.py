@@ -122,9 +122,10 @@ class OffloadTester(unittest.TestCase):
             path = os.path.join(tmp_dir, "model.safetensors")
             save_file({"weight": weight}, path)
             index = {"weight": {"safetensors_file": path}}
-            weight_map = OffloadedWeightsLoader(index=index, device=torch.device("cpu"))
+            for device in [torch.device("cpu"), torch.device("cpu", 0)]:
+                weight_map = OffloadedWeightsLoader(index=index, device=device)
 
-            torch.testing.assert_close(weight_map["weight"], weight)
+                torch.testing.assert_close(weight_map["weight"], weight)
 
     def test_extract_submodules_state_dict(self):
         state_dict = {"a.1": 0, "a.10": 1, "a.2": 2}
