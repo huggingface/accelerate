@@ -997,10 +997,12 @@ class BigModelingTester(unittest.TestCase):
 
         model_path = hf_hub_download("bigscience/bloom-560m", "pytorch_model.bin")
 
+        # Only use the first two devices: with 3+ devices the whole model lands on the last one
         model = load_checkpoint_and_dispatch(
             model,
             checkpoint=model_path,
             device_map="balanced",
+            max_memory={0: "4GiB", 1: "4GiB"},
         )
 
         assert model.h[0].self_attention.query_key_value.weight.dtype == torch.int8
@@ -1028,11 +1030,12 @@ class BigModelingTester(unittest.TestCase):
 
         model_path = hf_hub_download("bigscience/bloom-560m", "pytorch_model.bin")
 
-        # test with auto
+        # test with auto, on the first device only: with 3+ devices the whole model lands on the last one
         model = load_checkpoint_and_dispatch(
             model,
             checkpoint=model_path,
             device_map="auto",
+            max_memory={0: "4GiB"},
         )
 
         assert model.h[0].self_attention.query_key_value.weight.dtype == torch.int8
@@ -1092,11 +1095,12 @@ class BigModelingTester(unittest.TestCase):
 
         model_path = hf_hub_download("bigscience/bloom-560m", "pytorch_model.bin")
 
-        # test with auto
+        # test with auto, on the first device only: with 3+ devices the whole model lands on the last one
         model = load_checkpoint_and_dispatch(
             model,
             checkpoint=model_path,
             device_map="auto",
+            max_memory={0: "4GiB"},
         )
 
         assert model.h[0].self_attention.query_key_value.weight.dtype == torch.uint8
