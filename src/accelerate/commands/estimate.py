@@ -167,20 +167,15 @@ def create_ascii_table(headers: list, rows: list, title: str):
         max_column_width = max(len(value) for value in column_values)
         column_widths.append(max_column_width)
 
-    formats = [f"%{column_widths[i]}s" for i in range(len(rows[0]))]
+    inner_width = sum(column_widths) + len(column_widths) - 1
+    column_widths[-1] += max(0, len(title) - inner_width)
 
+    formats = [f"%{width}s" for width in column_widths]
     pattern = f"{sep_char}{sep_char.join(formats)}{sep_char}"
-    diff = 0
 
     def make_row(left_char, middle_char, right_char):
-        return f"{left_char}{middle_char.join([in_between * n for n in column_widths])}{in_between * diff}{right_char}"
+        return f"{left_char}{middle_char.join(in_between * width for width in column_widths)}{right_char}"
 
-    separator = make_row("├", "┼", "┤")
-    if len(title) > sum(column_widths):
-        diff = abs(len(title) - len(separator))
-        column_widths[-1] += diff
-
-    # Update with diff
     separator = make_row("├", "┼", "┤")
     initial_rows = [
         make_row("┌", in_between, "┐"),
@@ -188,13 +183,12 @@ def create_ascii_table(headers: list, rows: list, title: str):
         make_row("├", "┬", "┤"),
     ]
     table = "\n".join(initial_rows) + "\n"
-    column_widths[-1] += diff
     centered_line = [text.center(column_widths[i]) for i, text in enumerate(headers)]
     table += f"{pattern % tuple(centered_line)}\n{separator}\n"
     for i, line in enumerate(rows):
         centered_line = [t.center(column_widths[i]) for i, t in enumerate(line)]
         table += f"{pattern % tuple(centered_line)}\n"
-    table += f"└{'┴'.join([in_between * n for n in column_widths])}┘"
+    table += make_row("└", "┴", "┘")
 
     return table
 
