@@ -399,6 +399,35 @@ class CheckpointTest(AccelerateTestCase):
             assert os.path.exists(os.path.join(tmpdir, "checkpoints", "checkpoint_9"))
             assert os.path.exists(os.path.join(tmpdir, "checkpoints", "checkpoint_10"))
 
+    def test_load_older_checkpoint_warns_newer_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            set_seed(42)
+            model = DummyModel()
+            project_config = ProjectConfiguration(automatic_checkpoint_naming=True)
+            accelerator = Accelerator(project_dir=tmpdir, project_config=project_config)
+            model = accelerator.prepare(model)
+            accelerator.save_state(safe_serialization=self.use_safetensors)
+            accelerator.save_state(safe_serialization=self.use_safetensors)
+
+            checkpoints_dir = os.path.join(tmpdir, "checkpoints")
+            # Non-matching directories (e.g., temporary/partial saves) and non-directory entries must be ignored
+            os.mkdir(os.path.join(checkpoints_dir, "checkpoint_2.tmp"))
+            with open(os.path.join(checkpoints_dir, "checkpoint_3"), "w"):
+                pass
+
+            with self.assertLogs("accelerate.accelerator", level="WARNING") as cm:
+                accelerator.load_state(os.path.join(checkpoints_dir, "checkpoint_0"))
+            warning_msg = "\n".join(cm.output)
+            assert "checkpoint_0" in warning_msg
+            assert "checkpoint_1" in warning_msg
+            assert "newer" in warning_msg
+            assert "load_state()" in warning_msg
+            assert "checkpoint_2.tmp" not in warning_msg
+            assert "checkpoint_3" not in warning_msg
+
+            with self.assertNoLogs("accelerate.accelerator", level="WARNING"):
+                accelerator.load_state(os.path.join(checkpoints_dir, "checkpoint_1"))
+
     @run_first
     @require_non_cpu
     @require_non_torch_xla

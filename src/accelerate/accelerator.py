@@ -3695,6 +3695,39 @@ class Accelerator:
         self._load_model_state_pre_hook[handle.id] = hook
         return handle
 
+    def _warn_if_newer_checkpoints_exist(self, input_dir: str):
+        if not self.project_configuration.automatic_checkpoint_naming or not self.project_dir:
+            return
+        abs_input_dir = os.path.abspath(input_dir)
+        parent_dir, checkpoint_name = os.path.split(abs_input_dir)
+        match = re.fullmatch(r"checkpoint_([0-9]+)", checkpoint_name)
+        if match is None:
+            return
+        checkpoints_dir = os.path.abspath(os.path.join(os.path.expanduser(self.project_dir), "checkpoints"))
+        if parent_dir != checkpoints_dir:
+            return
+        loaded_iteration = int(match.group(1))
+        newer_checkpoints = []
+        for entry in os.listdir(checkpoints_dir):
+            entry_match = re.fullmatch(r"checkpoint_([0-9]+)", entry)
+            if entry_match is None:
+                continue
+            entry_iteration = int(entry_match.group(1))
+            if entry_iteration > loaded_iteration and os.path.isdir(os.path.join(checkpoints_dir, entry)):
+                newer_checkpoints.append((entry_iteration, entry))
+        if not newer_checkpoints:
+            return
+        newer_checkpoints.sort(key=lambda item: item[0])
+        newer_names = [name for _, name in newer_checkpoints]
+        latest_checkpoint = newer_names[-1]
+        logger.warning(
+            f"Loading older checkpoint `{checkpoint_name}` while newer checkpoint(s) exist in "
+            f"`{checkpoints_dir}` ({', '.join(newer_names)}). A subsequent call to `load_state()` without "
+            f"`input_dir` will resume from the newest checkpoint (`{latest_checkpoint}`). If you are rolling "
+            f"back, move or remove the newer checkpoints before continuing, or explicitly pass `input_dir` "
+            f"when restarting."
+        )
+
     def load_state(self, input_dir: str | None = None, load_kwargs: dict | None = None, **load_model_func_kwargs):
         """
         Loads the current states of the model, optimizer, scaler, RNG generators, and registered objects.
@@ -3734,6 +3767,7 @@ class Accelerator:
             input_dir = os.path.expanduser(input_dir)
             if not os.path.isdir(input_dir):
                 raise ValueError(f"Tried to find {input_dir} but folder does not exist")
+            self._warn_if_newer_checkpoints_exist(input_dir)
         elif self.project_configuration.automatic_checkpoint_naming:
             # Pick up from automatic checkpoint naming
             input_dir = os.path.join(self.project_dir, "checkpoints")
