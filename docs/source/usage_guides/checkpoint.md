@@ -63,8 +63,10 @@ for epoch in range(num_epochs):
     my_scheduler.step()
 
 # Restore the previous state
-accelerator.load_state("my/save/path/checkpointing/checkpoint_0")
+accelerator.load_state("my/save/path/checkpoints/checkpoint_0")
 ```
+
+When `automatic_checkpoint_naming` is enabled and you roll back to an older checkpoint, move or remove any newer `checkpoint_<j>` folders from `checkpoints/` first; otherwise a subsequent `accelerator.load_state()` without an explicit path will resume from the newest checkpoint.
 
 ## Restoring the state of the DataLoader 
 
