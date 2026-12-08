@@ -189,6 +189,145 @@ def _distributed_fallback_worker(rank: int, root_dir: str, use_safetensors: bool
             dist.destroy_process_group()
 
 
+def _distributed_save_iteration_agreement_worker(rank: int, root_dir: str, use_safetensors: bool):
+    # Simulate two nodes with one CPU/Gloo process each (`LOCAL_RANK=0`, `LOCAL_WORLD_SIZE=1`) so
+    # `save_on_each_node=True` writes checkpoints into each rank's own project directory.
+    env = {
+        "RANK": str(rank),
+        "LOCAL_RANK": "0",
+        "WORLD_SIZE": "2",
+        "LOCAL_WORLD_SIZE": "1",
+        "MASTER_ADDR": "127.0.0.1",
+        "OMP_NUM_THREADS": "1",
+        "GLOO_SOCKET_IFNAME": "lo",
+        "ACCELERATE_USE_CPU": "true",
+    }
+    rank_dir = os.path.join(root_dir, f"rank_{rank}")
+    os.makedirs(rank_dir, exist_ok=True)
+    with mock.patch.dict(os.environ, env):
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{root_dir}/rendezvous",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=60),
+        )
+        try:
+            AcceleratorState._reset_state()
+            GradientState._reset_state()
+
+            save_config = ProjectConfiguration(
+                project_dir=rank_dir, automatic_checkpoint_naming=True, save_on_each_node=True
+            )
+            accelerator = Accelerator(cpu=True, project_dir=rank_dir, project_config=save_config)
+            model = DummyModel()
+            with torch.no_grad():
+                model.a.fill_(10.0)
+                model.b.fill_(10.0)
+            model = accelerator.prepare(model)
+            # Save checkpoint_0 (weight 10) and checkpoint_1 (weight 20) on both ranks.
+            accelerator.save_state(safe_serialization=use_safetensors)
+
+            unwrapped = accelerator.unwrap_model(model)
+            with torch.no_grad():
+                unwrapped.a.fill_(20.0)
+                unwrapped.b.fill_(20.0)
+            accelerator.save_state(safe_serialization=use_safetensors)
+
+            # Remove checkpoint_1 on rank 1 only so rank 0 has [checkpoint_0, checkpoint_1]
+            # while rank 1 has only [checkpoint_0].
+            if rank == 1:
+                shutil.rmtree(os.path.join(rank_dir, "checkpoints", "checkpoint_1"))
+            accelerator.wait_for_everyone()
+
+            # Restart on both ranks and explicitly load checkpoint_0 by path.
+            AcceleratorState._reset_state()
+            GradientState._reset_state()
+            restart_config = ProjectConfiguration(
+                project_dir=rank_dir, automatic_checkpoint_naming=True, save_on_each_node=True
+            )
+            restart_accelerator = Accelerator(cpu=True, project_dir=rank_dir, project_config=restart_config)
+            restart_model = DummyModel()
+            with torch.no_grad():
+                restart_model.a.fill_(0.0)
+                restart_model.b.fill_(0.0)
+            restart_model = restart_accelerator.prepare(restart_model)
+
+            restart_accelerator.load_state(os.path.join(rank_dir, "checkpoints", "checkpoint_0"))
+            reloaded = restart_accelerator.unwrap_model(restart_model)
+            assert reloaded.a.item() == 10.0
+            assert reloaded.b.item() == 10.0
+            # Local counters differ after explicit load due to unequal checkpoint listings.
+            assert restart_accelerator.save_iteration == (2 if rank == 0 else 1)
+
+            # Both ranks update weights to 30 and perform an automatic save: they must agree
+            # on the same checkpoint number (checkpoint_2) rather than writing checkpoint_2 on
+            # rank 0 and checkpoint_1 on rank 1.
+            with torch.no_grad():
+                reloaded.a.fill_(30.0)
+                reloaded.b.fill_(30.0)
+            saved_location = restart_accelerator.save_state(safe_serialization=use_safetensors)
+            saved_name = os.path.basename(os.fspath(saved_location))
+            gathered_names: list[str | None] = [None] * 2
+            dist.all_gather_object(gathered_names, saved_name)
+            assert gathered_names == ["checkpoint_2", "checkpoint_2"], f"rank {rank} saw {gathered_names}"
+            assert os.path.isdir(os.path.join(rank_dir, "checkpoints", "checkpoint_2"))
+            if rank == 1:
+                assert not os.path.exists(os.path.join(rank_dir, "checkpoints", "checkpoint_1"))
+            assert restart_accelerator.save_iteration == 3
+
+            # A subsequent automatic load_state() must restore weight 30 on both ranks (not 20 on
+            # rank 0 and 30 on rank 1).
+            AcceleratorState._reset_state()
+            GradientState._reset_state()
+            verify_config = ProjectConfiguration(
+                project_dir=rank_dir, automatic_checkpoint_naming=True, save_on_each_node=True
+            )
+            verify_accelerator = Accelerator(cpu=True, project_dir=rank_dir, project_config=verify_config)
+            verify_model = DummyModel()
+            with torch.no_grad():
+                verify_model.a.fill_(0.0)
+                verify_model.b.fill_(0.0)
+            verify_model = verify_accelerator.prepare(verify_model)
+
+            verify_accelerator.load_state()
+            verified = verify_accelerator.unwrap_model(verify_model)
+            assert verified.a.item() == 30.0, f"rank {rank} loaded a={verified.a.item()}, expected 30.0"
+            assert verified.b.item() == 30.0, f"rank {rank} loaded b={verified.b.item()}, expected 30.0"
+            assert verify_accelerator.save_iteration == 3
+
+            # Also verify a rank with no checkpoints/ directory yet proposes its current iteration (0)
+            # without erroring and agrees with a rank proposing a higher iteration.
+            AcceleratorState._reset_state()
+            GradientState._reset_state()
+            fresh_dir = os.path.join(root_dir, f"fresh_rank_{rank}")
+            os.makedirs(fresh_dir, exist_ok=True)
+            fresh_config = ProjectConfiguration(
+                project_dir=fresh_dir,
+                automatic_checkpoint_naming=True,
+                save_on_each_node=True,
+                iteration=2 if rank == 0 else 0,
+            )
+            fresh_accelerator = Accelerator(cpu=True, project_dir=fresh_dir, project_config=fresh_config)
+            fresh_model = DummyModel()
+            with torch.no_grad():
+                fresh_model.a.fill_(40.0)
+                fresh_model.b.fill_(40.0)
+            fresh_model = fresh_accelerator.prepare(fresh_model)
+            assert not os.path.exists(os.path.join(fresh_dir, "checkpoints"))
+
+            fresh_saved = fresh_accelerator.save_state(safe_serialization=use_safetensors)
+            fresh_saved_name = os.path.basename(os.fspath(fresh_saved))
+            gathered_fresh: list[str | None] = [None] * 2
+            dist.all_gather_object(gathered_fresh, fresh_saved_name)
+            assert gathered_fresh == ["checkpoint_2", "checkpoint_2"], f"rank {rank} saw {gathered_fresh}"
+            assert fresh_accelerator.save_iteration == 3
+        finally:
+            AcceleratorState._reset_state()
+            GradientState._reset_state()
+            dist.destroy_process_group()
+
+
 def parameterized_custom_name_func(func, param_num, param):
     # customize the test name generator function as we want both params to appear in the sub-test
     # name, as by default it shows only the first param
@@ -534,6 +673,17 @@ class CheckpointTest(AccelerateTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             mp.spawn(_distributed_fallback_worker, args=(tmpdir, self.use_safetensors), nprocs=2, join=True)
 
+    @skipUnless(dist.is_available() and dist.is_gloo_available(), "Requires torch.distributed with Gloo")
+    def test_save_state_agrees_on_checkpoint_iteration_across_ranks(self):
+        # Regression test for #4597 round-2 review: with two CPU/Gloo workers, `save_on_each_node=True`,
+        # and unequal checkpoint listings (only rank 0 has `checkpoint_1`), after both ranks explicitly
+        # load `checkpoint_0`, the next automatic `save_state()` must agree on the same checkpoint number
+        # across ranks so a subsequent automatic `load_state()` restores the same weights on every rank.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mp.spawn(
+                _distributed_save_iteration_agreement_worker, args=(tmpdir, self.use_safetensors), nprocs=2, join=True
+            )
+
     def test_crash_during_save_leaves_no_partial_checkpoint(self):
         # Regression test for #4549 (silent case): a crash just before `random_states_0.pkl` is written leaves a
         # folder that loads without an error but without the random states, so the fallback in `load_state()` never
@@ -857,6 +1007,34 @@ class CheckpointTest(AccelerateTestCase):
                 "checkpoint_5",
             ]
             assert scheduler.scheduler.last_epoch == 6
+
+    def test_load_state_preserves_higher_configured_checkpoint_iteration(self):
+        # Regression test for #4597 review: if `ProjectConfiguration(iteration=...)` is already
+        # higher than `highest_existing + 1`, neither automatic nor explicit `load_state()` may
+        # lower the configured checkpoint iteration.
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as tmpdir:
+                set_seed(42)
+                model = DummyModel()
+                project_config = ProjectConfiguration(project_dir=tmpdir, automatic_checkpoint_naming=True)
+                accelerator = Accelerator(project_dir=tmpdir, project_config=project_config)
+                model = accelerator.prepare(model)
+                accelerator.save_state(safe_serialization=self.use_safetensors)
+                checkpoints_dir = os.path.join(tmpdir, "checkpoints")
+                checkpoint = os.path.join(checkpoints_dir, "checkpoint_0")
+
+                set_seed(123)
+                resumed_model = DummyModel()
+                resumed_config = ProjectConfiguration(
+                    project_dir=tmpdir, automatic_checkpoint_naming=True, iteration=10
+                )
+                resumed = Accelerator(project_dir=tmpdir, project_config=resumed_config)
+                resumed_model = resumed.prepare(resumed_model)
+                resumed.load_state(checkpoint if explicit else None)
+                assert resumed.save_iteration == 10
+
+                resumed.save_state(safe_serialization=self.use_safetensors)
+                assert sorted(os.listdir(checkpoints_dir)) == ["checkpoint_0", "checkpoint_10"]
 
     def test_explicit_load_state_outside_checkpoints_leaves_iteration_unchanged(self):
         # An explicit load from a folder outside the project's `checkpoints/` folder must not touch

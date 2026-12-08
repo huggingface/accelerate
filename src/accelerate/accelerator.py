@@ -3555,9 +3555,11 @@ class Accelerator:
         If a `ProjectConfiguration` was passed to the `Accelerator` object with `automatic_checkpoint_naming` enabled
         then checkpoints will be saved to `self.project_dir/checkpoints`. If the number of current saves is greater
         than `total_limit` then the oldest save is deleted. Each checkpoint is saved in separate folders named
-        `checkpoint_<iteration>`. The checkpoint is first written to a temporary folder and renamed to its final name
-        only once all files have been written, so a crash during saving never leaves a partial checkpoint behind;
-        checkpoints beyond `total_limit` are deleted only after the new checkpoint has been committed.
+        `checkpoint_<iteration>`. In distributed runs, all processes agree on the next checkpoint number before saving
+        so ranks never write to different checkpoint numbers. The checkpoint is first written to a temporary folder and
+        renamed to its final name only once all files have been written, so a crash during saving never leaves a
+        partial checkpoint behind; checkpoints beyond `total_limit` are deleted only after the new checkpoint has been
+        committed.
 
         Otherwise they are just saved to `output_dir`.
 
@@ -3594,6 +3596,25 @@ class Accelerator:
         checkpoint_dir = None
         if self.project_configuration.automatic_checkpoint_naming:
             checkpoints_dir = output_dir
+            # In distributed runs, agree on the next checkpoint number across ranks before computing
+            # the staging and final checkpoint paths. Ranks can propose different numbers (for example
+            # after an explicit `load_state()` when per-node checkpoint directories have unequal
+            # listings), so taking the maximum ensures every rank writes the same `checkpoint_<i>`
+            # without colliding with a folder another rank already owns.
+            if (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                proposed_iterations: list[int | None] = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(proposed_iterations, self.save_iteration)
+                agreed_iteration = max(proposed_iterations)
+                if agreed_iteration != self.project_configuration.iteration:
+                    logger.info(
+                        f"Agreed on checkpoint iteration {agreed_iteration} across processes "
+                        f"(local proposal was {self.project_configuration.iteration})."
+                    )
+                self.project_configuration.iteration = agreed_iteration
             checkpoint_dir = os.path.join(checkpoints_dir, f"checkpoint_{self.save_iteration}")
             if os.path.exists(checkpoint_dir):
                 raise ValueError(
@@ -3743,13 +3764,13 @@ class Accelerator:
         `checkpoints_dir`, so the next automatic save continues the numbering instead of restarting at
         `checkpoint_0`. The counter is one past the highest existing checkpoint number, even when the load fell
         back to an older checkpoint: reusing the newer folder's number would make the next save raise
-        `already exists`.
+        `already exists`. Preserve a configured iteration if it is already higher.
         """
         folders = _sorted_checkpoint_dirs(checkpoints_dir)
         if len(folders) == 0:
             return
         highest = max(int(os.path.basename(folder).rsplit("_", 1)[1]) for folder in folders)
-        self.project_configuration.iteration = highest + 1
+        self.project_configuration.iteration = max(self.project_configuration.iteration, highest + 1)
         loaded_from = f" after loading from {loaded_dir}" if loaded_dir is not None else ""
         logger.info(f"Restored checkpoint iteration to {self.project_configuration.iteration}{loaded_from}")
 
