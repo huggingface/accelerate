@@ -20,6 +20,8 @@ import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
 
 import pytest
 import torch
@@ -28,6 +30,8 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from accelerate import Accelerator
+from accelerate.checkpointing import load_accelerator_state, save_accelerator_state
+from accelerate.state import PartialState
 from accelerate.test_utils import (
     DEFAULT_LAUNCH_COMMAND,
     execute_subprocess_async,
@@ -408,6 +412,30 @@ class CheckpointTest(AccelerateTestCase):
         env_kwargs = dict(use_safe_tensors=str(self.use_safetensors), omp_num_threads="1")
         with patch_environment(**env_kwargs):
             execute_subprocess_async(cmd)
+
+
+class RandomStatesCheckpointingTest(AccelerateTestCase):
+    def test_missing_random_states_warns_on_non_main_rank(self):
+        PartialState()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_path = Path(tmpdir) / "random_states_1.pkl"
+            with mock.patch.dict(PartialState._shared_state, {"process_index": 1, "num_processes": 2}):
+                self.assertFalse(PartialState().is_main_process)
+
+                with self.assertLogs("accelerate.checkpointing", level="WARNING") as cm:
+                    override = load_accelerator_state(tmpdir, [], [], [], [], process_index=1)
+
+                self.assertEqual(override, {})
+                self.assertEqual(len(cm.output), 1)
+                self.assertIn("[RANK 1]", cm.output[0])
+                self.assertIn(str(expected_path), cm.output[0])
+                self.assertIn("FileNotFoundError", cm.output[0])
+
+                # Ensure successful load produces no warnings and restores step.
+                save_accelerator_state(tmpdir, [], [], [], [], process_index=1, step=5)
+                with self.assertNoLogs("accelerate.checkpointing", level="WARNING"):
+                    override = load_accelerator_state(tmpdir, [], [], [], [], process_index=1)
+                self.assertEqual(override, {"step": 5})
 
 
 if __name__ == "__main__":
