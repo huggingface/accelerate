@@ -20,7 +20,7 @@ import matplotlib.pyplot as plt
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dir", type=str, help="Directory containing the memory usage data")
+    parser.add_argument("--dir", type=str, required=True, help="Directory containing the memory usage data")
     parser.add_argument(
         "--memory_threshold",
         type=int,
