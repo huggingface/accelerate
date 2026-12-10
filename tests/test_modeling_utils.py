@@ -37,6 +37,7 @@ from accelerate.test_utils import (
 from accelerate.utils.modeling import (
     align_module_device,
     check_device_map,
+    check_tied_parameters_on_same_device,
     clean_device_map,
     compute_module_sizes,
     compute_module_total_buffer_size,
@@ -862,10 +863,10 @@ class ModelingUtilsTester(unittest.TestCase):
         model.linear1.register_buffer("test_buffer1", torch.zeros(10, 2))
         model.batchnorm.register_buffer("test_buffer2", torch.zeros(10, 3))
         model.linear2.register_buffer("test_buffer3", torch.zeros(10, 3))
-        model.linear3 = nn.Linear(4, 5)
+        model.linear3 = nn.Linear(4, 7)
         model.linear3.register_buffer("test_buffer4", torch.zeros(10, 2))
-        # model has size 336(parameters) + 440(buffers): linear1 64 + 80, batchnorm 72 + 160, linear2 100 + 120,
-        # linear3 100 + 80
+        # model has size 336(parameters) + 440(buffers): linear1 64 + 80 = 144, batchnorm 32 + 160 = 192,
+        # linear2 100 + 120 = 220, linear3 140 + 80 = 220 (cannot pack into two 400-byte GPUs, so offload is needed)
 
         # Now we have two devices, linear1 will fit on device 0, batchnorm will fit on device 1, and the second device
         # can hold all remaining buffers
@@ -1014,6 +1015,114 @@ class ModelingUtilsTester(unittest.TestCase):
         # Verify that the entire model is assigned to device 0
         expected_device_map = {"batchnorm": 0, "linear1": "disk", "linear2": "disk"}
         assert device_map == expected_device_map
+
+    def test_infer_auto_device_map_with_outlier_no_split_layer(self):
+        # Models with a single oversized no_split layer (e.g., an embedded n-gram/PLE table inside layers.1)
+        # previously stranded earlier GPUs and spilled tail layers to CPU even when total GPU memory sufficed.
+        gib = 1024**3
+
+        class OutlierDecoderLayer(nn.Module):
+            def __init__(self, size_gib: float):
+                super().__init__()
+                self.weight = nn.Parameter(torch.empty(int(size_gib * gib / 2), dtype=torch.bfloat16))
+
+        class OutlierModel(nn.Module):
+            def __init__(self, tie_head: bool = False):
+                super().__init__()
+                self.embed = nn.Linear(1, int(2.0 * gib / 2), bias=False, dtype=torch.bfloat16)
+                self.layers = nn.ModuleList([OutlierDecoderLayer(42.5 if i == 1 else 1.6) for i in range(40)])
+                head_gib = 2.0 if tie_head else 1.0
+                self.lm_head = nn.Linear(1, int(head_gib * gib / 2), bias=False, dtype=torch.bfloat16)
+
+        def assert_valid_gpu_map(model, device_map, max_memory):
+            check_device_map(model, device_map)
+            sizes = compute_module_sizes(model, dtype=torch.bfloat16)
+            assert all(dev not in ("cpu", "disk") for dev in device_map.values())
+            used = {}
+            for name, dev in device_map.items():
+                used[dev] = used.get(dev, 0) + sizes[name]
+            for dev, mem in used.items():
+                assert mem <= max_memory[dev]
+
+        with init_empty_weights():
+            model = OutlierModel()
+
+        # 4x 44 GiB GPUs (176 GiB total for ~107.9 GiB model): direct and balanced max_memory
+        max_memory_4 = {0: 44 * gib, 1: 44 * gib, 2: 44 * gib, 3: 44 * gib, "cpu": 100 * gib}
+        dmap_4 = infer_auto_device_map(
+            model, max_memory=dict(max_memory_4), no_split_module_classes=["OutlierDecoderLayer"], dtype=torch.bfloat16
+        )
+        assert_valid_gpu_map(model, dmap_4, max_memory_4)
+
+        balanced_4 = get_balanced_memory(
+            model, max_memory=dict(max_memory_4), no_split_module_classes=["OutlierDecoderLayer"], dtype=torch.bfloat16
+        )
+        dmap_bal = infer_auto_device_map(
+            model, max_memory=dict(balanced_4), no_split_module_classes=["OutlierDecoderLayer"], dtype=torch.bfloat16
+        )
+        assert_valid_gpu_map(model, dmap_bal, balanced_4)
+
+        # 3x 44 GiB GPUs (132 GiB total): requires revisiting GPU 0 after placing the 42.5 GiB outlier on GPU 1
+        max_memory_3 = {0: 44 * gib, 1: 44 * gib, 2: 44 * gib, "cpu": 100 * gib}
+        dmap_3 = infer_auto_device_map(
+            model, max_memory=dict(max_memory_3), no_split_module_classes=["OutlierDecoderLayer"], dtype=torch.bfloat16
+        )
+        assert_valid_gpu_map(model, dmap_3, max_memory_3)
+
+        # Excluded 0-memory GPU must not receive any modules
+        max_memory_zero = {0: 0, 1: 44 * gib, 2: 44 * gib, 3: 44 * gib, "cpu": 100 * gib}
+        dmap_zero = infer_auto_device_map(
+            model,
+            max_memory=dict(max_memory_zero),
+            no_split_module_classes=["OutlierDecoderLayer"],
+            dtype=torch.bfloat16,
+        )
+        assert_valid_gpu_map(model, dmap_zero, max_memory_zero)
+        assert 0 not in dmap_zero.values()
+
+        # Tied weights + outlier layer on 3x 44 GiB GPUs
+        with init_empty_weights():
+            tied_model = OutlierModel(tie_head=True)
+        tied_model.lm_head.weight = tied_model.embed.weight
+        dmap_tied = infer_auto_device_map(
+            tied_model,
+            max_memory=dict(max_memory_3),
+            no_split_module_classes=["OutlierDecoderLayer"],
+            dtype=torch.bfloat16,
+        )
+        assert_valid_gpu_map(tied_model, dmap_tied, max_memory_3)
+        check_tied_parameters_on_same_device(find_tied_parameters(tied_model), dmap_tied)
+
+        # Genuine CPU offload (2x 44 GiB = 88 GiB < 107.9 GiB): GPU 0 must still reserve room for largest offloaded layer
+        max_memory_2 = {0: 44 * gib, 1: 44 * gib, "cpu": 100 * gib}
+        dmap_2 = infer_auto_device_map(
+            model, max_memory=dict(max_memory_2), no_split_module_classes=["OutlierDecoderLayer"], dtype=torch.bfloat16
+        )
+        check_device_map(model, dmap_2)
+        sizes = compute_module_sizes(model, dtype=torch.bfloat16)
+        assert any(dev in ("cpu", "disk") for dev in dmap_2.values())
+        gpu0_used = sum(sizes[name] for name, dev in dmap_2.items() if dev == 0)
+        max_offloaded = max(sizes[name] for name, dev in dmap_2.items() if dev in ("cpu", "disk"))
+        assert gpu0_used + max_offloaded <= max_memory_2[0]
+
+        # Heterogeneous GPUs with a late outlier layer ({0: 44 GiB, 1: 30 GiB, 2: 30 GiB})
+        class LateOutlierModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(
+                    [OutlierDecoderLayer(1.6) for _ in range(21)] + [OutlierDecoderLayer(42.5)]
+                )
+
+        with init_empty_weights():
+            late_model = LateOutlierModel()
+        max_memory_het = {0: 44 * gib, 1: 30 * gib, 2: 30 * gib, "cpu": 100 * gib}
+        dmap_het = infer_auto_device_map(
+            late_model,
+            max_memory=dict(max_memory_het),
+            no_split_module_classes=["OutlierDecoderLayer"],
+            dtype=torch.bfloat16,
+        )
+        assert_valid_gpu_map(late_model, dmap_het, max_memory_het)
 
     @require_non_cpu
     def test_get_balanced_memory(self):
