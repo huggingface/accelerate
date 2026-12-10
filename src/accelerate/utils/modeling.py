@@ -1275,71 +1275,22 @@ def fallback_allocate(
     return name, module, modules
 
 
-def infer_auto_device_map(
-    model: nn.Module,
-    max_memory: Optional[dict[Union[int, str], Union[int, str]]] = None,
-    no_split_module_classes: Optional[list[str]] = None,
+def _compute_device_map(
+    devices: list[Union[int, str]],
+    max_memory: dict[Union[int, str], int],
+    main_devices: list[Union[int, str]],
+    module_sizes: dict[str, int],
+    tied_parameters: list[list[str]],
+    no_split_module_classes: list[str],
+    modules_to_treat: list[tuple[str, nn.Module]],
     dtype: Optional[Union[str, torch.dtype]] = None,
     special_dtypes: Optional[dict[str, Union[str, torch.dtype]]] = None,
     verbose: bool = False,
-    clean_result: bool = True,
     offload_buffers: bool = False,
     fallback_allocation: bool = False,
+    revisit_devices: bool = False,
 ):
-    """
-    Compute a device map for a given model giving priority to GPUs, then offload on CPU and finally offload to disk,
-    such that:
-    - we don't exceed the memory available of any of the GPU.
-    - if offload to the CPU is needed, there is always room left on GPU 0 to put back the layer offloaded on CPU that
-      has the largest size.
-    - if offload to the CPU is needed,we don't exceed the RAM available on the CPU.
-    - if offload to the disk is needed, there is always room left on the CPU to put back the layer offloaded on disk
-      that has the largest size.
-
-    <Tip>
-
-    All computation is done analyzing sizes and dtypes of the model parameters. As a result, the model can be on the
-    meta device (as it would if initialized within the `init_empty_weights` context manager).
-
-    </Tip>
-
-    Args:
-        model (`torch.nn.Module`):
-            The model to analyze.
-        max_memory (`Dict`, *optional*):
-            A dictionary device identifier to maximum memory. Will default to the maximum memory available if unset.
-            Example: `max_memory={0: "1GB"}`.
-        no_split_module_classes (`List[str]`, *optional*):
-            A list of layer class names that should never be split across device (for instance any layer that has a
-            residual connection).
-        dtype (`str` or `torch.dtype`, *optional*):
-            If provided, the weights will be converted to that type when loaded.
-        special_dtypes (`Dict[str, Union[str, torch.device]]`, *optional*):
-            If provided, special dtypes to consider for some specific weights (will override dtype used as default for
-            all weights).
-        verbose (`bool`, *optional*, defaults to `False`):
-            Whether or not to provide debugging statements as the function builds the device_map.
-        clean_result (`bool`, *optional*, defaults to `True`):
-            Clean the resulting device_map by grouping all submodules that go on the same device together.
-        offload_buffers (`bool`, *optional*, defaults to `False`):
-            In the layers that are offloaded on the CPU or the hard drive, whether or not to offload the buffers as
-            well as the parameters.
-        fallback_allocation (`bool`, *optional*, defaults to `False`):
-            When regular allocation fails, try to allocate a module that fits in the size limit using BFS.
-    """
-
-    # Initialize the variables
-    (
-        devices,
-        max_memory,
-        main_devices,
-        gpus,
-        module_sizes,
-        tied_parameters,
-        no_split_module_classes,
-        modules_to_treat,
-    ) = _init_infer_auto_device_map(model, max_memory, no_split_module_classes, dtype, special_dtypes)
-
+    modules_to_treat = list(modules_to_treat)
     device_map = OrderedDict()
     current_device = 0
     device_memory_used = {device: 0 for device in devices}
@@ -1347,7 +1298,11 @@ def infer_auto_device_map(
     device_minimum_assignment_memory = {}
 
     # Initialize maximum largest layer, to know which space to keep in memory
-    max_layer_size, max_layer_names = get_max_layer_size(modules_to_treat, module_sizes, no_split_module_classes)
+    track_max_layer = bool(main_devices) or fallback_allocation
+    if track_max_layer:
+        max_layer_size, max_layer_names = get_max_layer_size(modules_to_treat, module_sizes, no_split_module_classes)
+    else:
+        max_layer_size, max_layer_names = 0, []
 
     # Ready ? This is going to be a bit messy.
     while len(modules_to_treat) > 0:
@@ -1355,13 +1310,14 @@ def infer_auto_device_map(
         if verbose:
             print(f"\nTreating module {name}.")
         # Max size in the remaining layers may have changed since we took one, so we maybe update it.
-        max_layer_names = [n for n in max_layer_names if n != name and not n.startswith(name + ".")]
-        if len(max_layer_names) == 0:
-            max_layer_size, max_layer_names = get_max_layer_size(
-                [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                module_sizes,
-                no_split_module_classes,
-            )
+        if track_max_layer:
+            max_layer_names = [n for n in max_layer_names if n != name and not n.startswith(name + ".")]
+            if len(max_layer_names) == 0:
+                max_layer_size, max_layer_names = get_max_layer_size(
+                    [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
+                    module_sizes,
+                    no_split_module_classes,
+                )
         # Assess size needed
         module_size = module_sizes[name]
 
@@ -1452,7 +1408,7 @@ def infer_auto_device_map(
                 )
             split_happened = False
             for tied_module_name, tied_module in zip(tied_module_names, tied_modules):
-                tied_module_children = list(tied_module.named_children())
+                tied_module_children = list(tied_module.named_children()) if isinstance(tied_module, nn.Module) else []
                 if len(tied_module_children) == 0 or tied_module.__class__.__name__ in no_split_module_classes:
                     # can't break this one.
                     continue
@@ -1470,11 +1426,12 @@ def infer_auto_device_map(
                     + modules_to_treat[tied_module_index + 1 :]
                 )
                 # Update the max layer size.
-                max_layer_size, max_layer_names = get_max_layer_size(
-                    [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                    module_sizes,
-                    no_split_module_classes,
-                )
+                if track_max_layer:
+                    max_layer_size, max_layer_names = get_max_layer_size(
+                        [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
+                        module_sizes,
+                        no_split_module_classes,
+                    )
                 split_happened = True
                 break
 
@@ -1510,11 +1467,12 @@ def infer_auto_device_map(
                 modules_children = list(module.named_parameters(recurse=False)) + modules_children
                 modules_to_treat = [(f"{name}.{n}", v) for n, v in modules_children] + modules_to_treat
                 # Update the max layer size.
-                max_layer_size, max_layer_names = get_max_layer_size(
-                    [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                    module_sizes,
-                    no_split_module_classes,
-                )
+                if track_max_layer:
+                    max_layer_size, max_layer_names = get_max_layer_size(
+                        [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
+                        module_sizes,
+                        no_split_module_classes,
+                    )
                 continue
 
         # If no module is assigned to the current device, we attempt to allocate a fallback module
@@ -1536,15 +1494,166 @@ def infer_auto_device_map(
                 modules_to_treat = [(fallback_module_name, fallback_module)] + [(name, module)] + remaining_modules
                 continue
 
+        if revisit_devices:
+            next_device = next(
+                (
+                    idx
+                    for idx, candidate in enumerate(devices)
+                    if idx != current_device
+                    and device_memory_used[candidate] + module_size_with_ties <= max_memory[candidate]
+                ),
+                None,
+            )
+            if next_device is None and len(tied_params) > 0:
+                can_split_tied = any(
+                    isinstance(tied_module, nn.Module)
+                    and len(list(tied_module.named_children())) > 0
+                    and tied_module.__class__.__name__ not in no_split_module_classes
+                    for tied_module in tied_modules
+                )
+                if can_split_tied:
+                    next_device = next(
+                        (
+                            idx
+                            for idx, candidate in enumerate(devices)
+                            if idx != current_device
+                            and device_memory_used[candidate] + module_size <= max_memory[candidate]
+                        ),
+                        None,
+                    )
+            if next_device is None:
+                return None
+            current_device = next_device
+            modules_to_treat = [(name, module)] + modules_to_treat
+            continue
+
         if device_memory_used[device] == 0:
             device_minimum_assignment_memory[device] = module_size_with_ties + current_memory_reserved
 
         #  Neither the current module nor any tied modules can be split, so we move to the next device.
         device_memory_used[device] = device_memory_used[device] + current_memory_reserved
         current_device += 1
+        if current_device >= len(devices):
+            return None
         modules_to_treat = [(name, module)] + modules_to_treat
 
     device_memory_used = {device: mem for device, mem in device_memory_used.items() if mem > 0}
+    return device_map, device_memory_used, device_buffer_sizes, device_minimum_assignment_memory
+
+
+def infer_auto_device_map(
+    model: nn.Module,
+    max_memory: Optional[dict[Union[int, str], Union[int, str]]] = None,
+    no_split_module_classes: Optional[list[str]] = None,
+    dtype: Optional[Union[str, torch.dtype]] = None,
+    special_dtypes: Optional[dict[str, Union[str, torch.dtype]]] = None,
+    verbose: bool = False,
+    clean_result: bool = True,
+    offload_buffers: bool = False,
+    fallback_allocation: bool = False,
+):
+    """
+    Compute a device map for a given model giving priority to GPUs, then offload on CPU and finally offload to disk,
+    such that:
+    - we don't exceed the memory available of any of the GPU.
+    - if offload to the CPU is needed, there is always room left on GPU 0 to put back the layer offloaded on CPU that
+      has the largest size.
+    - if offload to the CPU is needed,we don't exceed the RAM available on the CPU.
+    - if offload to the disk is needed, there is always room left on the CPU to put back the layer offloaded on disk
+      that has the largest size.
+
+    <Tip>
+
+    All computation is done analyzing sizes and dtypes of the model parameters. As a result, the model can be on the
+    meta device (as it would if initialized within the `init_empty_weights` context manager).
+
+    </Tip>
+
+    Args:
+        model (`torch.nn.Module`):
+            The model to analyze.
+        max_memory (`Dict`, *optional*):
+            A dictionary device identifier to maximum memory. Will default to the maximum memory available if unset.
+            Example: `max_memory={0: "1GB"}`.
+        no_split_module_classes (`List[str]`, *optional*):
+            A list of layer class names that should never be split across device (for instance any layer that has a
+            residual connection).
+        dtype (`str` or `torch.dtype`, *optional*):
+            If provided, the weights will be converted to that type when loaded.
+        special_dtypes (`Dict[str, Union[str, torch.device]]`, *optional*):
+            If provided, special dtypes to consider for some specific weights (will override dtype used as default for
+            all weights).
+        verbose (`bool`, *optional*, defaults to `False`):
+            Whether or not to provide debugging statements as the function builds the device_map.
+        clean_result (`bool`, *optional*, defaults to `True`):
+            Clean the resulting device_map by grouping all submodules that go on the same device together.
+        offload_buffers (`bool`, *optional*, defaults to `False`):
+            In the layers that are offloaded on the CPU or the hard drive, whether or not to offload the buffers as
+            well as the parameters.
+        fallback_allocation (`bool`, *optional*, defaults to `False`):
+            When regular allocation fails, try to allocate a module that fits in the size limit using BFS.
+    """
+
+    # Initialize the variables
+    (
+        devices,
+        max_memory,
+        main_devices,
+        gpus,
+        module_sizes,
+        tied_parameters,
+        no_split_module_classes,
+        modules_to_treat,
+    ) = _init_infer_auto_device_map(model, max_memory, no_split_module_classes, dtype, special_dtypes)
+
+    device_map, device_memory_used, device_buffer_sizes, device_minimum_assignment_memory = _compute_device_map(
+        devices=devices,
+        max_memory=max_memory,
+        main_devices=main_devices,
+        module_sizes=module_sizes,
+        tied_parameters=tied_parameters,
+        no_split_module_classes=no_split_module_classes,
+        modules_to_treat=modules_to_treat,
+        dtype=dtype,
+        special_dtypes=special_dtypes,
+        verbose=verbose,
+        offload_buffers=offload_buffers,
+        fallback_allocation=fallback_allocation,
+    )
+
+    # If allocation spilled to CPU/disk even though total GPU memory can hold the model (e.g., an outlier no_split
+    # layer inflated GPU 0's offload reservation or stranded earlier GPUs), retry GPU-only placement without reserving
+    # offload space on GPU 0. Accept a retry only if every module fits on GPUs so the offload reservation invariant is
+    # preserved whenever CPU/disk offload is actually required.
+    active_gpus = [gpu for gpu in gpus if max_memory[gpu] > 0]
+    has_offload = any(dev in ("cpu", "disk") for dev in device_map.values())
+    if has_offload and len(active_gpus) > 0 and module_sizes[""] <= sum(max_memory[gpu] for gpu in active_gpus):
+        gpu_attempts = [
+            (active_gpus, False),
+            (active_gpus, True),
+        ]
+        if len({max_memory[gpu] for gpu in active_gpus}) > 1:
+            gpu_attempts.append((sorted(active_gpus, key=lambda gpu: max_memory[gpu]), True))
+
+        for gpu_devices, revisit in gpu_attempts:
+            retry = _compute_device_map(
+                devices=gpu_devices,
+                max_memory=max_memory,
+                main_devices=[],
+                module_sizes=module_sizes,
+                tied_parameters=tied_parameters,
+                no_split_module_classes=no_split_module_classes,
+                modules_to_treat=modules_to_treat,
+                dtype=dtype,
+                special_dtypes=special_dtypes,
+                verbose=verbose,
+                offload_buffers=offload_buffers,
+                fallback_allocation=False,
+                revisit_devices=revisit,
+            )
+            if retry is not None:
+                device_map, device_memory_used, device_buffer_sizes, device_minimum_assignment_memory = retry
+                break
 
     if clean_result:
         device_map = clean_device_map(device_map)
