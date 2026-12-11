@@ -846,6 +846,15 @@ class StatefulDataLoaderTester(AccelerateTestCase):
             assert torch.allclose(d1, d2)
 
     @require_torchdata_stateful_dataloader
+    def test_dataloader_dispatcher_state_dict_without_full_batch(self):
+        dataloader = DataLoaderDispatcher(
+            SimpleIterableDataset(3), batch_size=4, drop_last=True, use_stateful_dataloader=True
+        )
+        assert list(dataloader) == []
+        # The three dropped samples were consumed, so the saved state must not point back at the start.
+        assert dataloader.state_dict()["_iterator_finished"]
+
+    @require_torchdata_stateful_dataloader
     def test_dataloader_inheritance(self):
         """
         `DataLoaderAdapter`'s parent classes are dynamically constructed, assert that if use_stateful_dataloader=True,

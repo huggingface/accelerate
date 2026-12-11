@@ -874,6 +874,8 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
         if self._stop_iteration and next_batch_info[0] is None:
             # No batch to dispatch (e.g. empty data): end the iteration like a plain DataLoader would.
             self.iteration += 1
+            self.end_of_dataloader = True
+            self._update_state_dict()
             self.end()
             return
         batch_index = 0
