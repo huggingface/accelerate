@@ -524,6 +524,14 @@ class DataLoaderTester(AccelerateTestCase):
         for d in dataloader:
             assert isinstance(d, torch.Tensor)
 
+    @parameterized.expand([(0, False), (3, True)])
+    def test_iterable_dataset_without_full_batch(self, num_samples, drop_last):
+        # Like a plain DataLoader, the dispatcher yields nothing when the data holds no complete batch.
+        accelerator = Accelerator()
+        dataloader = DataLoader(SimpleIterableDataset(num_samples), batch_size=4, drop_last=drop_last)
+        assert list(accelerator.prepare_data_loader(dataloader)) == []
+        assert not accelerator.gradient_state.in_dataloader
+
     def test_iterable_dataset_with_non_tensor_samples(self):
         dataset = SimpleIterableDataset(10)
 
@@ -836,6 +844,15 @@ class StatefulDataLoaderTester(AccelerateTestCase):
         assert len(data1) == len(data2)
         for d1, d2 in zip(data1, data2):
             assert torch.allclose(d1, d2)
+
+    @require_torchdata_stateful_dataloader
+    def test_dataloader_dispatcher_state_dict_without_full_batch(self):
+        dataloader = DataLoaderDispatcher(
+            SimpleIterableDataset(3), batch_size=4, drop_last=True, use_stateful_dataloader=True
+        )
+        assert list(dataloader) == []
+        # The three dropped samples were consumed, so the saved state must not point back at the start.
+        assert dataloader.state_dict()["_iterator_finished"]
 
     @require_torchdata_stateful_dataloader
     def test_dataloader_inheritance(self):
