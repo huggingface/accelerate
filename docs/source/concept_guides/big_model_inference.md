@@ -258,7 +258,7 @@ device_map = infer_auto_device_map(my_model, max_memory={0: "10GiB", 1: "10GiB",
 
 <Tip warning={true}>
 
-    When a first allocation happens in PyTorch, it loads CUDA kernels which take about 1-2GB of memory depending on the GPU. Therefore you always have less usable memory than the actual size of the GPU. To see how much memory is actually used do `torch.ones(1).cuda()` and look at the memory usage.
+    When a first allocation happens in PyTorch, it loads device kernels (e.g. CUDA or XPU kernels) which take about 1-2GB of memory depending on the accelerator. Therefore you always have less usable memory than the actual size of the accelerator. To see how much memory is actually used do `torch.ones(1).to(torch.accelerator.current_accelerator())` and look at the memory usage.
 
     Therefore when you create memory maps with `max_memory` make sure to adjust the available memory accordingly to avoid out-of-memory errors.
 

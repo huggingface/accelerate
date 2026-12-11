@@ -23,7 +23,7 @@ In this tutorial you will see how to quickly setup  Local SGD Accelerate. Compar
 This example will use a very simplistic PyTorch training loop that performs gradient accumulation every two batches:
 
 ```python
-device = "cuda"
+device = torch.accelerator.current_accelerator()
 model.to(device)
 
 gradient_accumulation_steps = 2
