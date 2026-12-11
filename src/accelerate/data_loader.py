@@ -98,6 +98,18 @@ class SeedableRandomSampler(RandomSampler):
         self.epoch = epoch
 
 
+def _set_sampler_and_dataset_epoch(sampler, dataset, epoch):
+    if hasattr(sampler, "set_epoch"):
+        sampler.set_epoch(epoch)
+        # A user-supplied sampler may already forward the epoch to its dataset.
+        if type(sampler) is not SeedableRandomSampler or not getattr(
+            sampler, "_created_by_prepare_data_loader", False
+        ):
+            return
+    if hasattr(dataset, "set_epoch"):
+        dataset.set_epoch(epoch)
+
+
 class BatchSamplerShard(BatchSampler):
     """
     Wraps a PyTorch `BatchSampler` to generate batches for one of the processes only. Instances of this class will
@@ -616,16 +628,8 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
             self.batch_sampler.set_epoch(epoch)
         if hasattr(self.batch_sampler, "sampler") and hasattr(self.batch_sampler.sampler, "set_epoch"):
             self.batch_sampler.sampler.set_epoch(epoch)
-        if (
-            hasattr(self.batch_sampler, "batch_sampler")
-            and hasattr(self.batch_sampler.batch_sampler, "sampler")
-            and hasattr(self.batch_sampler.batch_sampler.sampler, "set_epoch")
-        ):
-            self.batch_sampler.batch_sampler.sampler.set_epoch(epoch)
-        # We support if a custom `Dataset` implementation has `set_epoch`
-        # or in general HF datasets `Datasets`
-        elif hasattr(self.dataset, "set_epoch"):
-            self.dataset.set_epoch(epoch)
+        nested_sampler = getattr(getattr(self.batch_sampler, "batch_sampler", None), "sampler", None)
+        _set_sampler_and_dataset_epoch(nested_sampler, self.dataset, epoch)
 
     @property
     def total_batch_size(self):
@@ -936,10 +940,8 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
         # In case it is manually passed in, the user can set it to what they like
         if self.iteration != epoch:
             self.iteration = epoch
-        if hasattr(self.batch_sampler, "sampler") and hasattr(self.batch_sampler.sampler, "set_epoch"):
-            self.batch_sampler.sampler.set_epoch(epoch)
-        elif hasattr(self.dataset, "set_epoch"):
-            self.dataset.set_epoch(epoch)
+        sampler = getattr(self.batch_sampler, "sampler", None)
+        _set_sampler_and_dataset_epoch(sampler, self.dataset, epoch)
 
     def __len__(self):
         whole_length = len(self.base_dataloader)
@@ -1197,6 +1199,7 @@ def prepare_data_loader(
             ),
             data_seed=data_seed,
         )
+        sampler._created_by_prepare_data_loader = True
 
     if isinstance(dataloader.sampler, RandomSampler) and state.distributed_type == DistributedType.XLA:
         # isinstance(dataloader.sampler, RandomSampler) indicates the original dataloader has `shuffle` enabled.
