@@ -18,7 +18,7 @@ import weakref
 import pytest
 import torch
 from parameterized import parameterized
-from torch.utils.data import BatchSampler, DataLoader, IterableDataset
+from torch.utils.data import BatchSampler, DataLoader, IterableDataset, Subset, TensorDataset
 
 from accelerate import Accelerator, PartialState
 from accelerate.data_loader import (
@@ -662,6 +662,60 @@ class DataLoaderTester(AccelerateTestCase):
         assert batch_sampler.epoch == 0
         dataloader.set_epoch(1)
         assert batch_sampler.epoch == 1
+
+    @parameterized.expand(
+        [
+            (sampler_kind, dispatch_batches)
+            for sampler_kind in ("generated", "manual", "forwarding")
+            for dispatch_batches in (False, True)
+        ]
+    )
+    def test_set_epoch_updates_sampler_and_dataset(self, sampler_kind, dispatch_batches):
+        class EpochTrackingDataset(TensorDataset):
+            def __init__(self):
+                super().__init__(torch.arange(8))
+                self.epochs = []
+
+            def set_epoch(self, epoch):
+                self.epochs.append(epoch)
+
+        class EpochForwardingSubset(Subset):
+            def set_epoch(self, epoch):
+                self.dataset.set_epoch(epoch)
+
+        class EpochForwardingSampler(SeedableRandomSampler):
+            def set_epoch(self, epoch):
+                super().set_epoch(epoch)
+                self.data_source.set_epoch(epoch)
+
+        dataset = EpochTrackingDataset()
+        wrapped_dataset = EpochForwardingSubset(dataset, range(len(dataset)))
+        sampler = None
+        if sampler_kind == "manual":
+            sampler = SeedableRandomSampler(wrapped_dataset)
+        elif sampler_kind == "forwarding":
+            sampler = EpochForwardingSampler(wrapped_dataset)
+
+        dataloader = prepare_data_loader(
+            DataLoader(wrapped_dataset, batch_size=2, shuffle=sampler is None, sampler=sampler),
+            device=torch.device("cpu"),
+            num_processes=2,
+            process_index=0,
+            put_on_device=True,
+            dispatch_batches=dispatch_batches,
+            use_seedable_sampler=sampler is None,
+        )
+        batch_sampler = dataloader.batch_sampler
+        if isinstance(batch_sampler, BatchSamplerShard):
+            batch_sampler = batch_sampler.batch_sampler
+
+        dataloader.set_epoch(1)
+
+        assert isinstance(batch_sampler.sampler, SeedableRandomSampler)
+        assert batch_sampler.sampler.epoch == 1
+        if sampler is not None:
+            assert batch_sampler.sampler is sampler
+        assert dataset.epochs == ([] if sampler_kind == "manual" else [1])
 
     def test_skip_first_batches_preserves_iteration(self):
         # Regression test: skip_first_batches must carry the DataLoaderShard's iteration
