@@ -658,6 +658,24 @@ class BigModelingTester(unittest.TestCase):
 
     @require_non_hpu  # hpu does not support device indexing "hpu:1"
     @require_multi_device
+    def test_dispatch_model_nested_device_override(self):
+        model = nn.Sequential(
+            nn.Sequential(nn.Linear(4, 4)),
+            nn.Sequential(nn.Sequential(nn.Linear(4, 4)), nn.Linear(4, 4)),
+        )
+        first, second = (f"{torch_device_type}:{index}" for index in range(2))
+        x = torch.randn(2, 4)
+        expected = model(x)
+
+        dispatch_model(model, {"": first, "1.0": second}, main_device=first)
+
+        self.assertEqual(model[0][0].weight.device, torch.device(first))
+        self.assertEqual(model[1][0][0].weight.device, torch.device(second))
+        self.assertEqual(model[1][1].weight.device, torch.device(first))
+        torch.testing.assert_close(expected, model(x).cpu(), atol=ATOL, rtol=RTOL)
+
+    @require_non_hpu  # hpu does not support device indexing "hpu:1"
+    @require_multi_device
     def test_dispatch_model_multi_devices_compile_fullgraph(self):
         # A sharded model only carries AlignDevicesHook, whose forward is plain device movement,
         # so Dynamo must be able to capture it in a single graph.

@@ -443,6 +443,7 @@ def attach_execution_device_hook(
     skip_keys: Optional[Union[str, list[str]]] = None,
     preload_module_classes: Optional[list[str]] = None,
     tied_params_map: Optional[dict[int, dict[torch.device, torch.Tensor]]] = None,
+    skip_modules: frozenset[str] = frozenset(),
 ):
     """
     Recursively attaches `AlignDevicesHook` to all submodules of a given model to make sure they have the right
@@ -475,13 +476,19 @@ def attach_execution_device_hook(
     if preload_module_classes is not None and module.__class__.__name__ in preload_module_classes:
         return
 
-    for child in module.children():
+    for name, child in module.named_children():
+        if name in skip_modules:
+            continue
+        child_prefix = f"{name}."
         attach_execution_device_hook(
             child,
             execution_device,
             skip_keys=skip_keys,
             preload_module_classes=preload_module_classes,
             tied_params_map=tied_params_map,
+            skip_modules=frozenset(
+                path.removeprefix(child_prefix) for path in skip_modules if path.startswith(child_prefix)
+            ),
         )
 
 
@@ -651,17 +658,26 @@ def attach_align_device_hook_on_blocks(
         offload = {key: offload for key in execution_device.keys()}
 
     if module_name in execution_device and module_name in offload and not offload[module_name]:
+        # Explicit child mappings must install their own hooks before they dispatch input tensors.
+        prefix = f"{module_name}." if module_name else ""
+        mapped_descendants = frozenset(
+            name.removeprefix(prefix) for name in offload if name != module_name and name.startswith(prefix)
+        )
         hook = AlignDevicesHook(
             execution_device=execution_device[module_name],
             offload_buffers=offload_buffers,
             io_same_device=(module_name == ""),
-            place_submodules=True,
+            place_submodules=not mapped_descendants,
             skip_keys=skip_keys,
             tied_params_map=tied_params_map,
         )
         add_hook_to_module(module, hook)
         attach_execution_device_hook(
-            module, execution_device[module_name], skip_keys=skip_keys, tied_params_map=tied_params_map
+            module,
+            execution_device[module_name],
+            skip_keys=skip_keys,
+            tied_params_map=tied_params_map,
+            skip_modules=mapped_descendants,
         )
     elif module_name in execution_device and module_name in offload:
         attach_align_device_hook(
