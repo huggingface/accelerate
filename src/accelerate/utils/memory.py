@@ -86,7 +86,7 @@ def should_reduce_batch_size(exception: Exception) -> bool:
         "DefaultCPUAllocator: can't allocate memory",  # CPU OOM
         "FATAL ERROR :: MODULE:PT_DEVMEM Allocation failed",  # HPU OOM
     ]
-    if isinstance(exception, RuntimeError) and len(exception.args) == 1:
+    if isinstance(exception, RuntimeError) and len(exception.args) == 1 and isinstance(exception.args[0], str):
         return any(err in exception.args[0] for err in _statements)
     return False
 
@@ -153,7 +153,7 @@ def find_executable_batch_size(
                 f"Remove this as the decorator already does so: `{function.__name__}({arg_str})`"
             )
         while True:
-            if batch_size == 0:
+            if batch_size <= 0:
                 raise RuntimeError("No executable batch size found, reached zero.")
             try:
                 return function(batch_size, *args, **kwargs)
