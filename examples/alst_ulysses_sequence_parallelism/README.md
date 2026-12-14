@@ -6,6 +6,8 @@ For nuances of usage please refer to the main HF Accelerate tutorial on [Context
 
 You need to use at least `2` gpus to enable ALST/Ulysses sequence parallelism.
 
+This example uses ZeRO-3, which requires `deepspeed>=0.20.2` for correct gradients with sequence parallelism.
+
 To run the example with `4` gpus:
 
 ```bash
