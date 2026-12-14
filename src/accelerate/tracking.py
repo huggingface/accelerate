@@ -1248,7 +1248,7 @@ class SwanLabTracker(GeneralTracker):
         logger.debug("SwanLab run closed")
 
 
-LOGGER_TYPE_TO_CLASS = {
+_BUILT_IN_TRACKERS = {
     "aim": AimTracker,
     "comet_ml": CometMLTracker,
     "mlflow": MLflowTracker,
@@ -1259,6 +1259,7 @@ LOGGER_TYPE_TO_CLASS = {
     "swanlab": SwanLabTracker,
     "trackio": TrackioTracker,
 }
+LOGGER_TYPE_TO_CLASS = _BUILT_IN_TRACKERS.copy()
 
 
 def register_tracker_class(tracker_class: type[GeneralTracker]):
@@ -1266,7 +1267,8 @@ def register_tracker_class(tracker_class: type[GeneralTracker]):
     Registers a custom [`GeneralTracker`] subclass so it can be referenced by its `name` in the `log_with` argument of
     [`Accelerator`], the same way as the built-in trackers.
 
-    The tracker must be registered before instantiating the [`Accelerator`] that uses it.
+    The tracker must be registered before instantiating the [`Accelerator`] that uses it. Selecting a replacement
+    by name works even if the original built-in tracker's package is unavailable.
 
     Args:
         tracker_class (subclass of [`GeneralTracker`]):
@@ -1359,8 +1361,11 @@ def filter_trackers(
                 elif log_type in LoggerType:
                     log_type = LoggerType(log_type)
                     if log_type not in loggers:
-                        if log_type in get_available_trackers():
-                            tracker_init = LOGGER_TYPE_TO_CLASS[str(log_type)]
+                        tracker_init = LOGGER_TYPE_TO_CLASS[log_type.value]
+                        if (
+                            log_type in get_available_trackers()
+                            or tracker_init is not _BUILT_IN_TRACKERS[log_type.value]
+                        ):
                             if tracker_init.requires_logging_directory:
                                 if logging_dir is None:
                                     raise ValueError(

@@ -912,6 +912,24 @@ class RegisterTrackerClassTest(unittest.TestCase):
             register_tracker_class(ShadowTracker)
         assert MyRegisteredTracker.name in str(cm.warning)
 
+    @mock.patch("accelerate.tracking.get_available_trackers", return_value=[])
+    def test_register_overrides_unavailable_builtin(self, _):
+        with self.assertWarnsRegex(UserWarning, "no supported trackers"):
+            accelerator = Accelerator(log_with="wandb")
+        assert not accelerator.log_with
+
+        class OfflineTracker(MyRegisteredTracker):
+            name = "wandb"
+
+        with self.assertWarnsRegex(UserWarning, "will be overwritten"):
+            register_tracker_class(OfflineTracker)
+
+        accelerator = Accelerator(log_with="wandb")
+        accelerator.init_trackers("some_project")
+        tracker = accelerator.get_tracker("wandb")
+        accelerator.end_training()
+        assert isinstance(tracker, OfflineTracker)
+
     def test_register_requires_logging_directory(self):
         register_tracker_class(MyDirRegisteredTracker)
 
