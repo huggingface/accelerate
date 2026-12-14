@@ -23,6 +23,7 @@ from safetensors import safe_open
 
 
 def offload_weight(weight, weight_name, offload_folder, index=None):
+    weight = weight.cpu().resolve_conj().resolve_neg()
     dtype = None
     # Check the string instead of the dtype to be compatible with versions of PyTorch that don't have bfloat16.
     if str(weight.dtype) == "torch.bfloat16":
@@ -33,7 +34,7 @@ def offload_weight(weight, weight_name, offload_folder, index=None):
         # NumPy does not handle any FP8 dtype either, so reinterpret the 1-byte data as int8.
         dtype = str(weight.dtype).split(".")[1]
         weight = weight.view(torch.int8)
-    array = weight.cpu().numpy()
+    array = weight.numpy()
     tensor_file = os.path.join(offload_folder, f"{weight_name}.dat")
     if index is not None:
         if dtype is None:

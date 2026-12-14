@@ -78,6 +78,19 @@ class OffloadTester(unittest.TestCase):
                 int_dtype = {1: torch.int8, 2: torch.int16, 4: torch.int32}[weight.element_size()]
                 assert torch.equal(weight.view(int_dtype), new_weight.view(int_dtype))
 
+    def test_offload_state_dict_preserves_lazy_tensor_views(self):
+        weight = torch.tensor([[1 + 2j, 3 - 4j]], dtype=torch.complex64)
+        conjugate = weight.conj()
+        cases = {
+            "conjugate": (conjugate, torch.tensor([[1 - 2j, 3 + 4j]], dtype=torch.complex64)),
+            "negative": (conjugate.imag, torch.tensor([[-2.0, 4.0]], dtype=torch.float32)),
+        }
+        for name, (view, expected) in cases.items():
+            with self.subTest(name=name), TemporaryDirectory() as tmp_dir:
+                offload_state_dict(tmp_dir, {name: view})
+                loader = OffloadedWeightsLoader(save_folder=tmp_dir)
+                torch.testing.assert_close(loader[name], expected, rtol=0, atol=0)
+
     def test_offload_weights_loader(self):
         model = ModelForTest()
         state_dict = model.state_dict()
