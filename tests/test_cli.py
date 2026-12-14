@@ -489,6 +489,24 @@ class ModelEstimatorTester(unittest.TestCase):
 
     parser = estimate_command_parser()
 
+    @patch("accelerate.commands.estimate.create_empty_model")
+    def test_estimate_command_aligns_table(self, create_empty_model):
+        create_empty_model.return_value = torch.nn.Sequential(torch.nn.Linear(2, 3))
+        for model_name in (
+            "org/model",
+            "org/bert-checkpoint-june-v1",
+            "org/small-language-model-experimental-checkpoint-with-a-long-name",
+        ):
+            with self.subTest(model_name=model_name):
+                args = self.parser.parse_args([model_name, "--dtypes", "float32", "float16"])
+                lines = capture_call_output(estimate_command, args).splitlines()
+
+                title = f"Memory Usage for loading `{model_name}`"
+                assert lines[1][1:-1].strip() == title
+                assert {len(line) for line in lines} == {max(54, len(title) + 2)}
+                assert all(line.endswith("│") for line in (lines[1], lines[3], *lines[5:-1]))
+                assert [line.split("│")[1].strip() for line in lines[5:-1]] == ["float32", "float16"]
+
     def test_invalid_model_name(self):
         with self.assertRaises(OSError, msg="Repo for model `somebrokenname` does not exist on the Hub"):
             args = self.parser.parse_args(["somebrokenname"])
