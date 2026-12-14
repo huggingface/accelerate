@@ -427,6 +427,7 @@ class PartialState:
         distributed inference, such as with different prompts.
 
         Note that when using a `dict`, all keys need to have the same number of elements.
+        Empty inputs are returned without padding.
 
         Args:
             inputs (`list`, `tuple`, `torch.Tensor`, `dict` of `list`/`tuple`/`torch.Tensor`, or `datasets.Dataset`):
@@ -464,10 +465,13 @@ class PartialState:
             return
         length = len(inputs)
         # Nested dictionary of any types
-        if isinstance(inputs, dict):
+        if isinstance(inputs, dict) and inputs:
             length = len(inputs[list(inputs.keys())[0]])
             if not all(len(v) == length for v in inputs.values()):
                 raise ValueError("All values in the dictionary must have the same length")
+        if length == 0:
+            yield inputs
+            return
         num_samples_per_process, num_extras = divmod(length, self.num_processes)
         start_index = self.process_index * num_samples_per_process + min(self.process_index, num_extras)
         end_index = start_index + num_samples_per_process + (1 if self.process_index < num_extras else 0)
