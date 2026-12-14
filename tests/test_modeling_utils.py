@@ -18,6 +18,7 @@ import tempfile
 import unittest
 import warnings
 from collections import OrderedDict
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -465,7 +466,7 @@ class ModelingUtilsTester(unittest.TestCase):
         # Check with whole checkpoint
         model = ModelForTest()
         with tempfile.TemporaryDirectory() as tmp_dir:
-            fname = os.path.join(tmp_dir, "pt_model.bin")
+            fname = Path(tmp_dir) / "pt_model.bin"
             torch.save(model.state_dict(), fname)
             load_checkpoint_in_model(model, fname)
 
@@ -561,7 +562,7 @@ class ModelingUtilsTester(unittest.TestCase):
     def test_load_checkpoint_in_model_all_disk_safetensors(self):
         model = ModelForTest()
         with tempfile.TemporaryDirectory() as tmp_dir:
-            fname = os.path.join(tmp_dir, "model.safetensors")
+            fname = Path(tmp_dir) / "model.safetensors"
             save_file(model.state_dict(), fname, metadata={"format": "pt"})
             new_model = ModelForTest()
             load_checkpoint_in_model(new_model, fname, device_map={"": "disk"}, offload_folder=tmp_dir)

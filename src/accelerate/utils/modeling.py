@@ -1868,10 +1868,11 @@ def load_checkpoint_in_model(
         dtype = dtype.replace("torch.", "")
         dtype = getattr(torch, dtype)
 
+    checkpoint = os.fsdecode(checkpoint)
     checkpoint_files = None
     index_filename = None
     if os.path.isfile(checkpoint):
-        if str(checkpoint).endswith(".json"):
+        if checkpoint.endswith(".json"):
             index_filename = checkpoint
         else:
             checkpoint_files = [checkpoint]
