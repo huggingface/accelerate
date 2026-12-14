@@ -103,6 +103,7 @@ class LocalSGD:
         """
 
         self.accelerator.wait_for_everyone()
-        with self.accelerator.autocast():
+        with torch.no_grad():
             for param in self.model.parameters():
-                param.data = self.accelerator.reduce(param.data, reduction="mean")
+                reduced = self.accelerator.reduce(param.data, reduction="mean")
+                param.data.copy_(reduced)
