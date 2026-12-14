@@ -395,7 +395,17 @@ class DataLoaderStateMixin:
         self.reset()
         with suppress(Exception):
             if not self._drop_last:
-                length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
+                # Determine the effective length of the data source.
+                # When a sampler is used (e.g. SubsetRandomSampler), the number
+                # of samples actually iterated over is determined by the sampler,
+                # not by the dataset length. We prefer the sampler length when
+                # available and has a usable __len__.
+                if hasattr(self.dataset, "total_dataset_length"):
+                    length = self.dataset.total_dataset_length
+                elif hasattr(self, "sampler") and hasattr(self.sampler, "__len__"):
+                    length = len(self.sampler)
+                else:
+                    length = len(self.dataset)
                 self.remainder = length % self.total_batch_size
         self.gradient_state._add_dataloader(self)
 
@@ -1461,3 +1471,5 @@ def skip_first_batches(dataloader, num_batches=0):
         dataloader = MpDeviceLoaderWrapper(dataloader, device)
 
     return dataloader
+
+
