@@ -42,6 +42,7 @@ from accelerate.utils import (
     is_hpu_available,
     is_mps_available,
     is_pytest_available,
+    is_xpu_available,
     set_seed,
     synchronize_rng_states,
 )
@@ -536,7 +537,7 @@ def training_check(use_seedable_sampler=False):
     accelerator.print("Training yielded the same results on one CPU or distributed setup with batch split.")
 
     # FP32 wrapper check
-    if is_cuda_available() or is_mps_available():
+    if is_cuda_available() or is_mps_available() or is_xpu_available():
         # Mostly a test that model.forward will have autocast when running unwrap_model(model, keep_fp32_wrapper=True)
         print("Keep fp32 wrapper check.")
         AcceleratorState._reset_state()
@@ -865,8 +866,8 @@ def main():
     init_state_check()
     state.wait_for_everyone()
 
-    if state.distributed_type == DistributedType.MULTI_GPU:
-        num_processes_per_node = torch.cuda.device_count()
+    if state.distributed_type in (DistributedType.MULTI_GPU, DistributedType.MULTI_XPU):
+        num_processes_per_node = torch.get_device_module(state.device.type).device_count()
     else:
         num_processes_per_node = state.num_processes
 
