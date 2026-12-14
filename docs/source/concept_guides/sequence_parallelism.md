@@ -162,13 +162,15 @@ Here we use 4 gpus, with 2 sequence parallelism replicas. Deepspeed-ZeRO is what
 
 Please note that a lot of magic is hidden inside [UlyssesSPDataLoaderAdapter](https://github.com/deepspeedai/DeepSpeed/blob/64c0052fa08438b4ecf4cae30af15091a92d2108/deepspeed/runtime/sequence_parallel/ulysses_sp.py#L442). It's used behind the scenes, wrapping your original DataLoader object, but you should be aware of it should you run into any problems. It also automatically injects the correct `shift_labels` into the batch dictionary, before the batch gets sharded across the participating ranks.
 
-Now the only remaining piece to start using ALST/UlyssesSP is to aggregate the loss across ranks using a differentiable `all_gather` to get the grads right. The following code does it, while also excluding any masked out with `-100` tokens, to get the correct average:
+Now the only remaining piece to start using ALST/UlyssesSP is to aggregate the loss across ranks. The following code computes the mean over the whole sequence, excluding the tokens masked out with `-100`. Each rank backpropagates only its own share of that mean: DeepSpeed sums gradients over the SP group, so backpropagating the full mean on every rank would scale them by `sp_size`.
 
 ```python
 sp_size = parallelism_config.sp_size if parallelism_config is not None else 1
 if sp_size > 1:
     sp_group = accelerator.torch_device_mesh["sp"].get_group()
-    sp_world_size = parallelism_config.sp_size
+
+# `from_pretrained` returns the model in eval mode, where sequence parallelism is off (see `sp_disable_in_eval`)
+model.train()
 
 # Normal training loop
 for iter, batch in enumerate(dl):
@@ -183,21 +185,14 @@ for iter, batch in enumerate(dl):
     shift_labels = batch["shift_labels"]
 
     if sp_size > 1:
-        # differentiable weighted per-shard-loss aggregation across ranks
-        losses_per_rank = torch.distributed.nn.functional.all_gather(loss, group=sp_group)
-        # special dealing with SFT that has prompt tokens that aren't used in loss computation
-        good_tokens = (shift_labels != -100).view(-1).sum()
-        good_tokens_per_rank = torch.distributed.nn.functional.all_gather(
-            good_tokens, group=sp_group
-        )
-        # Skip ranks with zero valid tokens to avoid NaN contamination (NaN * 0 = NaN)
-        total_loss = sum(
-            losses_per_rank[rank] * good_tokens_per_rank[rank]
-            for rank in range(sp_world_size)
-            if good_tokens_per_rank[rank] > 0
-        )
-        total_good_tokens = sum(good_tokens_per_rank)
-        loss = total_loss / max(total_good_tokens, 1)
+        # Token-weighted mean over the SP group. A shard with no valid token (e.g. only prompt tokens in SFT) has a
+        # NaN mean and contributes zero.
+        good_tokens = (shift_labels != -100).sum()
+        local_sum = torch.where(good_tokens > 0, loss.float(), 0.0) * good_tokens
+        totals = torch.stack((local_sum.detach(), good_tokens.float()))
+        torch.distributed.all_reduce(totals, group=sp_group)
+        # The value is the mean over the whole sequence, but the gradient is only this rank's share
+        loss = (local_sum + (totals[0] - local_sum.detach())) / totals[1].clamp(min=1)
 
     if rank == 0: accelerator.print(f"{iter}: {loss=}")
     accelerator.log(dict(train_loss=loss, step=iter))
@@ -205,6 +200,9 @@ for iter, batch in enumerate(dl):
     accelerator.backward(loss)
     optimizer.step()
 ```
+
+> [!Tip]
+> ZeRO-3 sums gradients over the SP group since `deepspeed==0.20.2` ([deepspeedai/DeepSpeed#8854](https://github.com/deepspeedai/DeepSpeed/pull/8854)). Older versions average them, so with ZeRO-3 on `deepspeed<0.20.2`, multiply `local_sum` by `sp_size`.
 
 Note that models automatically handle `shift_labels` when it's present in the batch. The model's forward pass receives `shift_labels` via `**kwargs` and passes it to the loss function, which correctly computes the loss for sequence parallelism. If you use [Liger Kernel](https://github.com/linkedin/Liger-Kernel), it also handles `shift_labels` seamlessly and computes loss in a very memory-efficient way. Liger is highly recommended for long sequence lengths, as it liberates GPU memory by using fused operations (e.g., fused logit-loss computation that never materializes the full logits tensor in memory).
 

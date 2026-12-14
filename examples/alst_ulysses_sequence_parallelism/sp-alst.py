@@ -114,9 +114,11 @@ if rank == 0:
 sp_size = parallelism_config.sp_size if parallelism_config else 1
 if sp_size > 1:
     sp_group = accelerator.torch_device_mesh["sp"].get_group()
-    sp_world_size = parallelism_config.sp_size
 
 unwrapped_model = accelerator.unwrap_model(model)
+
+# `from_pretrained` returns the model in eval mode, where sequence parallelism is off (see `sp_disable_in_eval`)
+model.train()
 
 # Normal training loop
 for iter, batch in enumerate(dl):
@@ -132,14 +134,15 @@ for iter, batch in enumerate(dl):
     loss = outputs.loss
 
     if sp_size > 1:
-        # differentiable weighted per-shard-loss aggregation across ranks
-        losses_per_rank = torch.distributed.nn.functional.all_gather(loss, group=sp_group)
-        # special dealing with SFT that has prompt tokens that aren't used in loss computation
-        good_tokens = (batch["shift_labels"] != -100).view(-1).sum()
-        good_tokens_per_rank = torch.distributed.nn.functional.all_gather(good_tokens, group=sp_group)
-        total_loss = sum(losses_per_rank[rank] * good_tokens_per_rank[rank] for rank in range(sp_world_size))
-        total_good_tokens = sum(good_tokens_per_rank)
-        loss = total_loss / max(total_good_tokens, 1)
+        # Token-weighted mean over the SP group. A shard with no valid token (e.g. only prompt tokens in SFT) has a
+        # NaN mean and contributes zero.
+        good_tokens = (batch["shift_labels"] != -100).sum()
+        local_sum = torch.where(good_tokens > 0, loss.float(), 0.0) * good_tokens
+        totals = torch.stack((local_sum.detach(), good_tokens.float()))
+        torch.distributed.all_reduce(totals, group=sp_group)
+        # The value is the mean over the whole sequence, but each rank backpropagates only its own share: DeepSpeed
+        # sums gradients over the SP group, so backpropagating the full mean on every rank would scale them by sp_size.
+        loss = (local_sum + (totals[0] - local_sum.detach())) / totals[1].clamp(min=1)
 
     if rank == 0:
         accelerator.print(f"{iter}: {loss=}")
