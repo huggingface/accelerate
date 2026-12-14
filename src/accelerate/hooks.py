@@ -266,6 +266,9 @@ class AlignDevicesHook(ModelHook):
         skip_keys: Optional[Union[str, list[str]]] = None,
         tied_params_map: Optional[dict[int, dict[torch.device, torch.Tensor]]] = None,
     ):
+        if isinstance(execution_device, torch.device) and execution_device.type == "cpu":
+            # Moving a Parameter to an indexed CPU device like cpu:0 returns a plain tensor, which breaks the hooks.
+            execution_device = "cpu"
         self.execution_device = execution_device
         self.offload = offload
         self.io_same_device = io_same_device
