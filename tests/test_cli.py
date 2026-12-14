@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -34,6 +36,7 @@ from accelerate.commands.tpu import tpu_command_launcher, tpu_command_parser
 from accelerate.test_utils.testing import (
     capture_call_output,
     path_in_accelerate_package,
+    require_matplotlib,
     require_multi_device,
     require_non_hpu,
     require_timm,
@@ -43,6 +46,14 @@ from accelerate.test_utils.testing import (
 )
 from accelerate.utils import TorchDynamoPlugin, patch_environment
 from accelerate.utils.launch import prepare_simple_launcher_cmd_env
+
+
+@require_matplotlib
+def test_fsdp2_visualizer_requires_directory():
+    script = Path(__file__).resolve().parents[1] / "benchmarks" / "fsdp2" / "visualize.py"
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2, result.stderr
+    assert "the following arguments are required: --dir" in result.stderr
 
 
 class EnvCommandTester(unittest.TestCase):
