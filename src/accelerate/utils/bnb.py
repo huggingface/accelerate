@@ -15,7 +15,7 @@
 
 import logging
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Optional, Union
 
 import torch
@@ -104,9 +104,15 @@ def load_and_quantize_model(
     if isinstance(device_map, dict) and len(device_map.keys()) > 1:
         modules_on_cpu = [key for key, value in device_map.items() if value in ["disk", "cpu"]]
 
+    # The module lists below depend on this model and `device_map`, so build them on a copy: writing them to the
+    # caller's config would carry them over to the next model quantized with it.
+    bnb_quantization_config = copy(bnb_quantization_config)
+
     # We keep some modules such as the lm_head in their original dtype for numerical stability reasons
     if bnb_quantization_config.skip_modules is None:
         bnb_quantization_config.skip_modules = get_keys_to_not_convert(model)
+    else:
+        bnb_quantization_config.skip_modules = list(bnb_quantization_config.skip_modules)
 
     # add cpu modules to skip modules only for 4-bit modules
     if load_in_4bit:
