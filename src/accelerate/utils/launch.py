@@ -586,30 +586,34 @@ def _convert_nargs_to_dict(nargs: list[str]) -> dict[str, str]:
         except ValueError:
             return s
 
+    def _is_option(argument):
+        return argument.startswith("-") and isinstance(_infer_type(argument), str)
+
     parser = argparse.ArgumentParser()
     _, unknown = parser.parse_known_args(nargs)
-    for index, argument in enumerate(unknown):
-        if argument.startswith(("-", "--")):
-            action = None
-            if index + 1 < len(unknown):  # checks if next index would be in list
-                if unknown[index + 1].startswith(("-", "--")):  # checks if next element is an key
-                    # raise an error if element is store_true or store_false
-                    raise ValueError(
-                        "SageMaker doesn’t support argparse actions for `store_true` or `store_false`. Please define explicit types"
-                    )
-            else:  # raise an error if last element is store_true or store_false
-                raise ValueError(
-                    "SageMaker doesn’t support argparse actions for `store_true` or `store_false`. Please define explicit types"
-                )
-            # adds argument to parser based on action_store true
-            if action is None:
-                parser.add_argument(argument, type=_infer_type)
-            else:
-                parser.add_argument(argument, action=action)
+    tokens = iter(unknown)
+    parser_args = []
+    for argument in tokens:
+        if not _is_option(argument):
+            parser_args.append(argument)
+            continue
+
+        value = next(tokens, None)
+        if value is None or _is_option(value):
+            raise ValueError(
+                "SageMaker doesn’t support argparse actions for `store_true` or `store_false`. Please define explicit types"
+            )
+
+        parser.add_argument(argument, type=_infer_type)
+        if value.startswith("-"):
+            # Attach negative numbers so argparse accepts forms such as -5e-5.
+            parser_args.append(f"{argument}={value}")
+        else:
+            parser_args.extend((argument, value))
 
     return {
         key: (literal_eval(value) if value in ("True", "False") else value)
-        for key, value in parser.parse_args(nargs).__dict__.items()
+        for key, value in parser.parse_args(parser_args).__dict__.items()
     }
 
 
