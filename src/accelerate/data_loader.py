@@ -490,8 +490,33 @@ class DataLoaderAdapter:
             self.dl_state_dict = self.base_dataloader.state_dict()
             # Potentially modify the state_dict to adjust for prefetching
             self.adjust_state_dict_for_prefetch()
-            # Then tag if we are at the end of the dataloader
+            # Tag if we are at the end of the dataloader
             self.dl_state_dict["_iterator_finished"] = self.end_of_dataloader
+
+    def _iter_base_dataloader(self, prefetch_first: bool = False):
+        """Create a base_dataloader iterator, preserving epoch-start and step CPU RNG on resume."""
+        resumed_rngs = getattr(self, "_resumed_epoch_rng_state", None)
+        if resumed_rngs is not None:
+            self._resumed_epoch_rng_state = None
+            self._epoch_start_rng_state = resumed_rngs
+            before_iter_rng, before_first_next_rng = resumed_rngs
+            step_rng_state = torch.get_rng_state()
+            try:
+                torch.set_rng_state(before_iter_rng)
+                dataloader_iter = iter(self.base_dataloader)
+                if prefetch_first:
+                    torch.set_rng_state(before_first_next_rng)
+                    return dataloader_iter, next(dataloader_iter)
+                return dataloader_iter
+            finally:
+                torch.set_rng_state(step_rng_state)
+        before_iter_rng = torch.get_rng_state()
+        dataloader_iter = iter(self.base_dataloader)
+        before_first_next_rng = torch.get_rng_state()
+        self._epoch_start_rng_state = (before_iter_rng, before_first_next_rng)
+        if prefetch_first:
+            return dataloader_iter, next(dataloader_iter)
+        return dataloader_iter
 
 
 class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
@@ -569,10 +594,9 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
         self.begin()
 
         self.set_epoch(self.iteration)
-        dataloader_iter = self.base_dataloader.__iter__()
         # We iterate one batch ahead to check when we are at the end
         try:
-            current_batch = next(dataloader_iter)
+            dataloader_iter, current_batch = self._iter_base_dataloader(prefetch_first=True)
         except StopIteration:
             self.end()
             return
@@ -866,7 +890,7 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
         # NOTE PyTorch DataLoader adds forward compatibilities for DataPipes, which broadcasts
         # shared seed to all dist processes. Thus, we need to create iterator for all dist processes.
         # But, we only iterate through the DataLoader on process 0.
-        main_iterator = self.base_dataloader.__iter__()
+        main_iterator = self._iter_base_dataloader()
         stop_iteration = False
         self._stop_iteration = False
         first_batch = None
@@ -1357,7 +1381,7 @@ class SkipDataLoader(DataLoaderAdapter, DataLoaderStateMixin):
 
     def __iter__(self):
         self.begin()
-        for index, batch in enumerate(self.base_dataloader.__iter__()):
+        for index, batch in enumerate(self._iter_base_dataloader()):
             if index >= self.skip_batches:
                 self._update_state_dict()
                 yield batch
@@ -1415,6 +1439,10 @@ def skip_first_batches(dataloader, num_batches=0):
         kwargs["drop_last"] = dataloader.drop_last
         kwargs["batch_size"] = dataloader.batch_size
 
+    resumed_epoch_rng = getattr(dataloader, "_resumed_epoch_rng_state", None)
+    if resumed_epoch_rng is not None:
+        dataloader._resumed_epoch_rng_state = None
+
     if isinstance(dataloader, DataLoaderDispatcher):
         if new_batch_sampler is None:
             # Need to manually skip batches in the dataloader
@@ -1456,6 +1484,9 @@ def skip_first_batches(dataloader, num_batches=0):
             dataloader = SkipDataLoader(dataset, skip_batches=num_batches, **kwargs)
         else:
             dataloader = DataLoader(dataset, batch_sampler=new_batch_sampler, **kwargs)
+
+    if resumed_epoch_rng is not None and isinstance(dataloader, DataLoaderAdapter):
+        dataloader._resumed_epoch_rng_state = resumed_epoch_rng
 
     if state.distributed_type == DistributedType.XLA:
         dataloader = MpDeviceLoaderWrapper(dataloader, device)

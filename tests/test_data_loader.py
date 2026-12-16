@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import random
+import tempfile
 import weakref
 
 import pytest
@@ -20,7 +21,7 @@ import torch
 from parameterized import parameterized
 from torch.utils.data import BatchSampler, DataLoader, IterableDataset
 
-from accelerate import Accelerator, PartialState
+from accelerate import Accelerator, DataLoaderConfiguration, PartialState
 from accelerate.data_loader import (
     BatchSamplerShard,
     DataLoaderDispatcher,
@@ -1089,3 +1090,44 @@ class StatefulDataLoaderTester(AccelerateTestCase):
 
         gradient_state = GradientState()
         assert gradient_state.active_dataloader is None
+
+    def _assert_resume_matches_uninterrupted(self, stateful: bool, shuffle: bool):
+        num_samples, batch_size, stop_after = 64, 4, 3
+
+        def make():
+            set_seed(0)
+            acc = Accelerator(
+                cpu=True,
+                dataloader_config=DataLoaderConfiguration(use_stateful_dataloader=stateful),
+            )
+            dl = acc.prepare(DataLoader(list(range(num_samples)), batch_size=batch_size, shuffle=shuffle))
+            return acc, dl
+
+        def step_outputs(batches):
+            return [(batch.tolist(), torch.rand(2).tolist()) for batch in batches]
+
+        _, ref_dl = make()
+        expected = step_outputs(ref_dl)
+
+        acc, dl = make()
+        it = iter(dl)
+        head = step_outputs(next(it) for _ in range(stop_after))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            acc.save_state(tmpdir)
+
+            resumed_acc, resumed_dl = make()
+            resumed_acc.load_state(tmpdir)
+            tail = step_outputs(resumed_dl if stateful else resumed_acc.skip_first_batches(resumed_dl, stop_after))
+
+        assert head + tail == expected
+
+    @parameterized.expand([(False,), (True,)])
+    def test_load_state_preserves_dataloader_and_rng_stream(self, shuffle: bool):
+        """Resuming via skip_first_batches must not advance global RNG or alter the epoch shuffle."""
+        self._assert_resume_matches_uninterrupted(stateful=False, shuffle=shuffle)
+
+    @parameterized.expand([(False,), (True,)])
+    @require_torchdata_stateful_dataloader
+    def test_load_state_preserves_stateful_dataloader_and_rng_stream(self, shuffle: bool):
+        """Resuming with StatefulDataLoader must not advance global RNG or alter the epoch shuffle."""
+        self._assert_resume_matches_uninterrupted(stateful=True, shuffle=shuffle)
