@@ -84,7 +84,10 @@ def get_physical_cpu_count() -> int:
 def get_int_from_env(env_keys, default):
     """Returns the first positive env value found in the `env_keys` list or the default."""
     for e in env_keys:
-        val = int(os.environ.get(e, -1))
+        try:
+            val = int(os.environ.get(e, -1))
+        except (TypeError, ValueError):
+            continue
         if val >= 0:
             return val
     return default
