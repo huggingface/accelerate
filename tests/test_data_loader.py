@@ -721,6 +721,14 @@ class DataLoaderTester(AccelerateTestCase):
         resumed = skip_first_batches(dataloader, num_batches=2)
         assert [(batch.tolist(), torch.rand(1).item()) for batch in resumed] == expected
 
+    def test_skip_first_batches_does_not_replay_collate_rng(self):
+        # The first resumed batch is collated inside the RNG guard, so its draws must not repeat in later batches.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(123)
+            dataloader = DataLoaderShard(list(range(5)), batch_size=1, collate_fn=lambda batch: torch.rand(1))
+            values = [batch.item() for batch in skip_first_batches(dataloader, num_batches=1)]
+        assert len(set(values)) == len(values), values
+
     @require_datasets
     def test_iterable_dataset_native_sharding_when_n_shards_equals_num_processes(self):
         """When n_shards == num_processes, native HF dataset sharding should be used."""

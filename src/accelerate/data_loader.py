@@ -14,6 +14,7 @@
 
 import importlib
 import math
+import zlib
 from contextlib import suppress
 from typing import Callable, Optional, Union
 
@@ -576,6 +577,11 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
         # checkpoint was saved, so the restored RNG state already includes those draws. Don't draw them again.
         resume_mid_epoch, self._resume_mid_epoch = self._resume_mid_epoch, False
         with torch.random.fork_rng(devices=[], enabled=resume_mid_epoch):
+            if resume_mid_epoch:
+                # Draws made here are rolled back on exit, so if they continued the restored stream, the first resumed
+                # batch would use values that later draws repeat. Seed from a hash of the current state to change them.
+                seed = zlib.crc32(torch.get_rng_state().numpy().tobytes())
+                torch.default_generator.manual_seed(seed)
             dataloader_iter = self.base_dataloader.__iter__()
             # We iterate one batch ahead to check when we are at the end
             try:
