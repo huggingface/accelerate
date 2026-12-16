@@ -30,9 +30,70 @@ from accelerate.test_utils import (
     torch_device,
 )
 from accelerate.test_utils.testing import AccelerateTestCase
-from accelerate.utils.bnb import load_and_quantize_model
+from accelerate.utils.bnb import get_keys_to_not_convert, load_and_quantize_model
 from accelerate.utils.dataclasses import BnbQuantizationConfig
 from accelerate.utils.memory import clear_device_cache
+
+
+_MODULES_NOT_CONVERTED = {}
+
+
+def modules_not_converted(cls, model, config):
+    r"""
+    The modules `load_and_quantize_model` leaves unquantized: the tied head plus any keep-in-fp32 modules.
+    `get_keys_to_not_convert` deepcopies the model, so the answer is computed once per test class.
+    """
+    if cls not in _MODULES_NOT_CONVERTED:
+        _MODULES_NOT_CONVERTED[cls] = get_keys_to_not_convert(model) + (config.keep_in_fp32_modules or [])
+    return _MODULES_NOT_CONVERTED[cls]
+
+
+@require_bnb
+class BnbQuantizationConfigReuseTest(unittest.TestCase):
+    class TinyTiedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(10, 4)
+            self.lm_head = nn.Linear(4, 10, bias=False)
+            self.lm_head.weight = self.emb.weight
+
+    def load_tiny_model(self, config, **kwargs):
+        model = self.TinyTiedModel()
+        if torch.cuda.is_available():
+            load_and_quantize_model(model, config, **kwargs)
+        else:
+            # quantization itself needs an accelerator; the skip lists these tests are
+            # about are built before that point is reached
+            with self.assertRaises(RuntimeError):
+                load_and_quantize_model(model, config, **kwargs)
+
+    def test_load_and_quantize_model_leaves_the_config_untouched(self):
+        config = BnbQuantizationConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float32)
+        self.load_tiny_model(config)
+
+        # a caller that reuses this config for a second model must not inherit the
+        # first model's skip list, which would leave the second model unquantized
+        self.assertIsNone(config.skip_modules)
+        self.assertIsNone(config.keep_in_fp32_modules)
+
+    def test_caller_skip_modules_are_not_extended(self):
+        config = BnbQuantizationConfig(
+            load_in_8bit=True, skip_modules=["lm_head"], keep_in_fp32_modules=["transformer.word_embeddings"]
+        )
+        self.load_tiny_model(config)
+
+        # the modules the loader adds to the skip list are its own; the caller's list stays as given
+        self.assertEqual(config.skip_modules, ["lm_head"])
+        self.assertEqual(config.keep_in_fp32_modules, ["transformer.word_embeddings"])
+
+    def test_offloaded_modules_are_not_added_to_the_callers_skip_list(self):
+        config = BnbQuantizationConfig(
+            load_in_4bit=True, skip_modules=["lm_head"], bnb_4bit_compute_dtype=torch.float32
+        )
+        self.load_tiny_model(config, device_map={"emb": "cpu", "lm_head": 0})
+
+        # the modules offloaded to cpu join the loader's own skip list, not the caller's
+        self.assertEqual(config.skip_modules, ["lm_head"])
 
 
 class BitsAndBytesConfigIntegration(unittest.TestCase):
@@ -105,6 +166,9 @@ class MixedInt8EmptyModelTest(AccelerateTestCase):
         self.weights_location = hf_hub_download(self.model_name, "pytorch_model.bin")
         self.bnb_quantization_config = BnbQuantizationConfig(load_in_8bit=True)
 
+        # the loader fills the skip lists on its own copy of the config; this is what it leaves unquantized
+        self.modules_not_converted = modules_not_converted(type(self), self.model_8bit, self.bnb_quantization_config)
+
         self.model_8bit = load_and_quantize_model(
             self.model_8bit,
             self.bnb_quantization_config,
@@ -150,10 +214,7 @@ class MixedInt8EmptyModelTest(AccelerateTestCase):
 
         for name, module in self.model_8bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                modules_not_converted = (
-                    self.bnb_quantization_config.keep_in_fp32_modules + self.bnb_quantization_config.skip_modules
-                )
-                if name not in modules_not_converted:
+                if name not in self.modules_not_converted:
                     assert module.weight.dtype == torch.int8
 
     def test_llm_skip(self):
@@ -556,6 +617,9 @@ class MixedInt8LoaddedModelTest(unittest.TestCase):
         self.bnb_quantization_config = BnbQuantizationConfig(load_in_8bit=True)
 
         self.model_8bit = AutoModelForCausalLM.from_pretrained(self.model_name, torch_dtype=torch.float16)
+        # the loader fills the skip lists on its own copy of the config; this is what it leaves unquantized
+        self.modules_not_converted = modules_not_converted(type(self), self.model_8bit, self.bnb_quantization_config)
+
         self.model_8bit = load_and_quantize_model(self.model_8bit, self.bnb_quantization_config)
 
         self.tokenizer = AutoTokenizer.from_pretrained("bigscience/bloom-1b7")
@@ -594,10 +658,7 @@ class MixedInt8LoaddedModelTest(unittest.TestCase):
 
         for name, module in self.model_8bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                modules_not_converted = (
-                    self.bnb_quantization_config.keep_in_fp32_modules + self.bnb_quantization_config.skip_modules
-                )
-                if name not in modules_not_converted:
+                if name not in self.modules_not_converted:
                     assert module.weight.dtype == torch.int8
 
     def test_generate_quality(self):
@@ -668,6 +729,9 @@ class Bnb4BitEmptyModelTest(unittest.TestCase):
         self.weights_location = hf_hub_download(self.model_name, "pytorch_model.bin")
         self.bnb_quantization_config = BnbQuantizationConfig(load_in_4bit=True)
 
+        # the loader fills the skip lists on its own copy of the config; this is what it leaves unquantized
+        self.modules_not_converted = modules_not_converted(type(self), self.model_4bit, self.bnb_quantization_config)
+
         self.model_4bit = load_and_quantize_model(
             self.model_4bit,
             self.bnb_quantization_config,
@@ -730,11 +794,7 @@ class Bnb4BitEmptyModelTest(unittest.TestCase):
 
         for name, module in self.model_4bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                if (
-                    name
-                    not in self.bnb_quantization_config.keep_in_fp32_modules
-                    + self.bnb_quantization_config.skip_modules
-                ):
+                if name not in self.modules_not_converted:
                     # 4-bit parameters are packed in uint8 variables
                     assert module.weight.dtype == torch.uint8
 
@@ -914,6 +974,9 @@ class Bnb4BitTestLoadedModel(unittest.TestCase):
         self.bnb_quantization_config = BnbQuantizationConfig(load_in_4bit=True)
 
         self.model_4bit = AutoModelForCausalLM.from_pretrained(self.model_name, torch_dtype=torch.float16)
+        # the loader fills the skip lists on its own copy of the config; this is what it leaves unquantized
+        self.modules_not_converted = modules_not_converted(type(self), self.model_4bit, self.bnb_quantization_config)
+
         self.model_4bit = load_and_quantize_model(self.model_4bit, self.bnb_quantization_config)
 
         self.tokenizer = AutoTokenizer.from_pretrained("bigscience/bloom-1b7")
@@ -953,11 +1016,7 @@ class Bnb4BitTestLoadedModel(unittest.TestCase):
 
         for name, module in self.model_4bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                if (
-                    name
-                    not in self.bnb_quantization_config.keep_in_fp32_modules
-                    + self.bnb_quantization_config.skip_modules
-                ):
+                if name not in self.modules_not_converted:
                     # 4-bit parameters are packed in uint8 variables
                     assert module.weight.dtype == torch.uint8
 
