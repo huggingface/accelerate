@@ -14,6 +14,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -39,6 +40,20 @@ class BitsAndBytesConfigIntegration(unittest.TestCase):
     def test_BnbQuantizationConfig(self):
         with self.assertRaises(ValueError):
             BnbQuantizationConfig(load_in_8bit=True, load_in_4bit=True)
+
+    # Runs on CPU without bitsandbytes: the call builds its module lists, then fails on the missing weights
+    @patch("accelerate.utils.bnb.is_4bit_bnb_available", return_value=True)
+    def test_load_and_quantize_model_does_not_change_config(self, _):
+        for expected in (None, ["0"]):
+            with self.subTest(skip_modules=expected):
+                skip_modules = None if expected is None else list(expected)
+                with init_empty_weights():
+                    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 4))
+                bnb_quantization_config = BnbQuantizationConfig(load_in_4bit=True, skip_modules=skip_modules)
+                with self.assertRaises(RuntimeError):
+                    load_and_quantize_model(model, bnb_quantization_config, device_map={"0": 0, "1": "cpu", "2": 0})
+                assert bnb_quantization_config.skip_modules == expected
+                assert bnb_quantization_config.keep_in_fp32_modules is None
 
 
 @require_cuda_or_xpu
