@@ -429,6 +429,8 @@ class DataLoaderAdapter:
 
         if hasattr(self.base_dataloader, "state_dict"):
             self.dl_state_dict = self.base_dataloader.state_dict()
+        # Set when the next iteration resumes partway through an epoch, see `DataLoaderShard.__iter__`.
+        self._resume_mid_epoch = False
 
     def __getattr__(self, name):
         # Avoid infinite recursion if we try to access a nonexistent base_dataloader attribute.
@@ -442,6 +444,7 @@ class DataLoaderAdapter:
 
     def load_state_dict(self, state_dict):
         self.base_dataloader.load_state_dict(state_dict)
+        self._resume_mid_epoch = state_dict.get("_num_yielded", 0) > 0 and not state_dict.get("_iterator_finished")
 
     @property
     def __class__(self):
@@ -569,13 +572,17 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
         self.begin()
 
         self.set_epoch(self.iteration)
-        dataloader_iter = self.base_dataloader.__iter__()
-        # We iterate one batch ahead to check when we are at the end
-        try:
-            current_batch = next(dataloader_iter)
-        except StopIteration:
-            self.end()
-            return
+        # When resuming mid-epoch, the uninterrupted run created its iterator and fetched the first batch before the
+        # checkpoint was saved, so the restored RNG state already includes those draws. Don't draw them again.
+        resume_mid_epoch, self._resume_mid_epoch = self._resume_mid_epoch, False
+        with torch.random.fork_rng(devices=[], enabled=resume_mid_epoch):
+            dataloader_iter = self.base_dataloader.__iter__()
+            # We iterate one batch ahead to check when we are at the end
+            try:
+                current_batch = next(dataloader_iter)
+            except StopIteration:
+                self.end()
+                return
 
         batch_index = 0
         while True:
@@ -1450,6 +1457,7 @@ def skip_first_batches(dataloader, num_batches=0):
             iteration=dataloader.iteration,
             **kwargs,
         )
+        dataloader._resume_mid_epoch = num_batches > 0
     else:
         if new_batch_sampler is None:
             # Need to manually skip batches in the dataloader
