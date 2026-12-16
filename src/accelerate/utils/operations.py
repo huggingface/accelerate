@@ -797,14 +797,16 @@ def pad_input_tensors(tensor, batch_size, num_processes, dim=0):
     """
 
     def _pad_input_tensors(tensor, batch_size, num_processes, dim=0):
-        # Pad dim 0 up to the next multiple of `num_processes` so the batch can be
+        # Pad `dim` up to the next multiple of `num_processes` so the batch can be
         # split evenly across processes. Batches that are already a multiple are left
         # as they are instead of being padded to an unrelated size.
         remainder = batch_size % num_processes
         to_pad = 0 if remainder == 0 else num_processes - remainder
         old_size = tensor.shape
+        if -len(old_size) <= dim < 0:
+            dim += len(old_size)
         new_size = list(old_size)
-        new_size[0] = batch_size + to_pad
+        new_size[dim] = batch_size + to_pad
         new_tensor = tensor.new_zeros(tuple(new_size))
         indices = tuple(slice(0, old_size[dim]) if i == dim else slice(None) for i in range(len(new_size)))
         new_tensor[indices] = tensor

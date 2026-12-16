@@ -427,7 +427,7 @@ class UtilsTester(unittest.TestCase):
         assert result.shape == torch.Size([66, 4, 4])
 
     def test_pad_input_tensors_divisibility(self):
-        # pad_input_tensors must pad dim-0 up to the next multiple of num_processes
+        # pad_input_tensors must pad `dim` up to the next multiple of num_processes
         # (no padding when already divisible), so the batch can be split evenly.
         # Regression: the old code returned 16 for (12, 6) and 10 for (8, 4),
         # neither of which is a multiple of num_processes.
@@ -441,6 +441,24 @@ class UtilsTester(unittest.TestCase):
                 padded = pad_input_tensors(torch.zeros(batch_size, 2), batch_size, num_processes)
                 assert padded.shape[0] >= batch_size
                 assert padded.shape[0] % num_processes == 0
+
+        # Non-zero and negative `dim`, including value preservation and nested inputs.
+        x = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+        padded_dim1 = pad_input_tensors(x, 3, 6, dim=1)
+        assert padded_dim1.shape == torch.Size([4, 6])
+        assert torch.equal(padded_dim1[:, :3], x)
+        assert torch.equal(padded_dim1[:, 3:], torch.zeros(4, 3))
+        assert pad_input_tensors(torch.zeros(4, 3), 4, 6, dim=1).shape == torch.Size([4, 6])
+        assert pad_input_tensors(torch.zeros(4, 6), 6, 3, dim=1).shape == torch.Size([4, 6])
+
+        padded_neg_dim = pad_input_tensors(x, 3, 6, dim=-1)
+        assert torch.equal(padded_neg_dim, padded_dim1)
+        assert pad_input_tensors(torch.zeros(2, 3, 5), 3, 4, dim=-2).shape == torch.Size([2, 4, 5])
+
+        nested = pad_input_tensors({"a": x, "b": [torch.ones(2, 3, 5)]}, 3, 4, dim=1)
+        assert nested["a"].shape == torch.Size([4, 4])
+        assert torch.equal(nested["a"][:, :3], x)
+        assert nested["b"][0].shape == torch.Size([2, 4, 5])
 
     def test_send_to_device_compiles(self):
         compiled_send_to_device = torch.compile(send_to_device, fullgraph=True)
