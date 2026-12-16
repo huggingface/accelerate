@@ -147,6 +147,13 @@ def save_accelerator_state(
     states["random_state"] = random.getstate()
     states["numpy_random_seed"] = np.random.get_state()
     states["torch_manual_seed"] = torch.get_rng_state()
+    epoch_rng_states = {
+        i: epoch_rng
+        for i, dl in enumerate(dataloaders)
+        if (epoch_rng := getattr(dl, "_epoch_start_rng_state", None)) is not None
+    }
+    if epoch_rng_states:
+        states["dataloader_epoch_rng_states"] = epoch_rng_states
     device_type, device_module = get_torch_accelerator_backend()
     if device_type is not None:
         rng_key = f"torch_{device_type}_manual_seed"
@@ -287,6 +294,9 @@ def load_accelerator_state(
         random.setstate(states["random_state"])
         np.random.set_state(states["numpy_random_seed"])
         torch.set_rng_state(states["torch_manual_seed"])
+        for i, epoch_rng in states.get("dataloader_epoch_rng_states", {}).items():
+            if i < len(dataloaders):
+                dataloaders[i]._resumed_epoch_rng_state = epoch_rng
         device_type, device_module = get_torch_accelerator_backend()
         rng_key = f"torch_{device_type}_manual_seed"
         if device_type is not None and rng_key in states:
