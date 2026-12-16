@@ -297,6 +297,16 @@ class DataLoaderTester(AccelerateTestCase):
         expected = [[], []]
         self.check_batch_sampler_shards(batch_sampler, expected, even_batches=False)
 
+    def test_batch_sampler_shards_with_splits_no_even_length(self):
+        # A partial last batch only reaches the ranks whose slice of it is non-empty, so a rank that does not get it
+        # must not count it in its length either.
+        batch_sampler = BatchSampler(range(5), batch_size=4, drop_last=False)
+        batch_sampler_shards = [
+            BatchSamplerShard(batch_sampler, 2, i, split_batches=True, even_batches=False) for i in range(2)
+        ]
+        assert [len(shard) for shard in batch_sampler_shards] == [2, 1]
+        assert [len(list(shard)) for shard in batch_sampler_shards] == [2, 1]
+
     def test_batch_sampler_shards_with_splits_no_even(self):
         # Check the shards when the dataset is a round multiple of batch size.
         batch_sampler = BatchSampler(range(24), batch_size=4, drop_last=False)
