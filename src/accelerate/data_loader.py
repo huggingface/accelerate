@@ -167,6 +167,8 @@ class BatchSamplerShard(BatchSampler):
                 return length
             sampler = getattr(self.batch_sampler, "sampler", None)
             if sampler is None or not hasattr(sampler, "__len__"):
+                # An unsized sampler gives no way to locate the tail, so report what the batch sampler says.
+                # A partial tail may still be skipped for this process, which is why this is a fallback.
                 return length
             batch_length = self.batch_size // self.num_processes
             tail = len(sampler) - (length - 1) * self.batch_size
