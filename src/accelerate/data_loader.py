@@ -160,8 +160,19 @@ class BatchSamplerShard(BatchSampler):
 
     def __len__(self):
         if self.split_batches:
-            # Split batches does not change the length of the batch sampler
-            return len(self.batch_sampler)
+            # Split batches does not change the length of the batch sampler, except for a partial last batch that
+            # does not reach this process: `_iter_with_split` skips it when this process' slice of it is empty.
+            length = len(self.batch_sampler)
+            if self.drop_last or self.even_batches or length == 0 or self.batch_size is None:
+                return length
+            sampler = getattr(self.batch_sampler, "sampler", None)
+            if sampler is None or not hasattr(sampler, "__len__"):
+                return length
+            batch_length = self.batch_size // self.num_processes
+            tail = len(sampler) - (length - 1) * self.batch_size
+            if 0 < tail < self.batch_size and tail <= batch_length * self.process_index:
+                return length - 1
+            return length
         if len(self.batch_sampler) % self.num_processes == 0:
             # If the length is a round multiple of the number of processes, it's easy.
             return len(self.batch_sampler) // self.num_processes
