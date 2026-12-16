@@ -16,6 +16,7 @@
 import logging
 import os
 from copy import deepcopy
+from dataclasses import replace
 from typing import Optional, Union
 
 import torch
@@ -98,6 +99,19 @@ def load_and_quantize_model(
             "You have a version of `bitsandbytes` that is not compatible with 4bit quantization,"
             "make sure you have the latest version of `bitsandbytes` installed."
         )
+
+    # work on a copy: the skip lists below are filled in on the config, and a caller
+    # that reuses the same config for a second model would otherwise inherit the first
+    # model's skip list, leaving its layers unquantized
+    bnb_quantization_config = replace(
+        bnb_quantization_config,
+        skip_modules=None
+        if bnb_quantization_config.skip_modules is None
+        else list(bnb_quantization_config.skip_modules),
+        keep_in_fp32_modules=None
+        if bnb_quantization_config.keep_in_fp32_modules is None
+        else list(bnb_quantization_config.keep_in_fp32_modules),
+    )
 
     modules_on_cpu = []
     # custom device map
