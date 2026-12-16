@@ -148,6 +148,8 @@ class BatchSamplerShard(BatchSampler):
         self.even_batches = even_batches
         self.batch_size = getattr(batch_sampler, "batch_size", None)
         self.drop_last = getattr(batch_sampler, "drop_last", False)
+        # Exposed so that `set_epoch` reaches the sampler, including through the `SkipBatchSampler` used on resume
+        self.sampler = getattr(batch_sampler, "sampler", None)
         if split_batches and (self.batch_size is None or self.batch_size % num_processes != 0):
             raise ValueError(
                 f"To use `BatchSamplerShard` in `split_batches` mode, the batch size ({self.batch_size}) "
