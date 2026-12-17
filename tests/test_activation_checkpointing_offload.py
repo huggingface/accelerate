@@ -11,12 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+from types import SimpleNamespace
+
 import torch
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper, offload_wrapper
 
 from accelerate.test_utils import torch_device
 from accelerate.test_utils.testing import AccelerateTestCase, require_cuda_or_xpu
+from accelerate.utils import FullyShardedDataParallelPlugin
+from accelerate.utils.fsdp_utils import fsdp2_apply_ac
 
 
 device_module = getattr(torch, torch_device, torch.cuda)
@@ -24,7 +29,7 @@ device_module = getattr(torch, torch_device, torch.cuda)
 
 def offloaded(module):
     """What `fsdp2_apply_ac` builds when `activation_checkpointing_offload` is on."""
-    return offload_wrapper(checkpoint_wrapper(module, preserve_rng_state=False))
+    return offload_wrapper(checkpoint_wrapper(module))
 
 
 class Block(nn.Module):
@@ -87,7 +92,7 @@ class ActivationCheckpointingOffloadTester(AccelerateTestCase):
             return held
 
         with_offload = held_after_forward(offloaded)
-        without = held_after_forward(lambda m: checkpoint_wrapper(m, preserve_rng_state=False))
+        without = held_after_forward(lambda m: checkpoint_wrapper(m))
         assert with_offload < without, f"offload held {with_offload} bytes, plain held {without}"
 
     def test_caller_can_still_read_the_input(self):
@@ -117,3 +122,50 @@ class ActivationCheckpointingOffloadTester(AccelerateTestCase):
         x = torch.randn(2, 16, 64, device=torch_device, requires_grad=True)
         block(x, capture_list=captured).sum().backward()
         assert captured and captured[0].requires_grad
+
+
+class DropoutBlock(Block):
+    """Stochastic layer: recomputing it from a different RNG state draws a different mask."""
+
+    def __init__(self, dim=64, dropout=0.5):
+        super().__init__(dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, hidden_states, scale=1.0):
+        return hidden_states + self.down(self.dropout(torch.nn.functional.silu(self.up(hidden_states)))) * scale
+
+
+class ActivationCheckpointingRNGTester(AccelerateTestCase):
+    """A checkpointed layer must recompute under the RNG state it saw in the forward pass.
+
+    `fsdp2_apply_ac` wraps modules and does not shard them, so this runs on CPU. The reference is the same model
+    left uncheckpointed.
+    """
+
+    @staticmethod
+    def _apply_ac(model, offload):
+        plugin = FullyShardedDataParallelPlugin(
+            fsdp_version=2,
+            cpu_ram_efficient_loading=False,
+            activation_checkpointing=True,
+            activation_checkpointing_offload=offload,
+            auto_wrap_policy="TRANSFORMER_BASED_WRAP",
+            transformer_cls_names_to_wrap=["DropoutBlock"],
+        )
+        plugin.set_auto_wrap_policy(model)
+        return fsdp2_apply_ac(SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin)), model)
+
+    def test_dropout_gradients_match_an_uncheckpointed_model(self):
+        for offload in (False, True):
+            torch.manual_seed(0)
+            reference = nn.Sequential(*[DropoutBlock() for _ in range(3)])
+            checkpointed = self._apply_ac(copy.deepcopy(reference), offload)
+
+            x = torch.randn(2, 16, 64)
+            torch.manual_seed(1)
+            reference(x.clone()).sum().backward()
+            torch.manual_seed(1)
+            checkpointed(x.clone()).sum().backward()
+
+            for actual, wanted in zip(checkpointed.parameters(), reference.parameters()):
+                torch.testing.assert_close(actual.grad, wanted.grad, msg=f"offload={offload}")
