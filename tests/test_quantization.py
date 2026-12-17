@@ -14,6 +14,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -30,7 +31,7 @@ from accelerate.test_utils import (
     torch_device,
 )
 from accelerate.test_utils.testing import AccelerateTestCase
-from accelerate.utils.bnb import load_and_quantize_model
+from accelerate.utils.bnb import get_keys_to_not_convert, load_and_quantize_model
 from accelerate.utils.dataclasses import BnbQuantizationConfig
 from accelerate.utils.memory import clear_device_cache
 
@@ -39,6 +40,55 @@ class BitsAndBytesConfigIntegration(unittest.TestCase):
     def test_BnbQuantizationConfig(self):
         with self.assertRaises(ValueError):
             BnbQuantizationConfig(load_in_8bit=True, load_in_4bit=True)
+
+    # Runs on CPU without bitsandbytes: the call builds its module lists, then fails on the missing weights
+    @patch("accelerate.utils.bnb.is_4bit_bnb_available", return_value=True)
+    def test_load_and_quantize_model_does_not_change_config(self, _):
+        for expected in (None, ["0"]):
+            with self.subTest(skip_modules=expected):
+                skip_modules = None if expected is None else list(expected)
+                with init_empty_weights():
+                    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 4))
+                bnb_quantization_config = BnbQuantizationConfig(load_in_4bit=True, skip_modules=skip_modules)
+                with self.assertRaises(RuntimeError):
+                    load_and_quantize_model(model, bnb_quantization_config, device_map={"0": 0, "1": "cpu", "2": 0})
+                assert bnb_quantization_config.skip_modules == expected
+                assert bnb_quantization_config.keep_in_fp32_modules is None
+
+
+@require_cuda_or_xpu
+@require_bnb
+class BnbQuantizationConfigReuseTest(unittest.TestCase):
+    def test_offloaded_modules_do_not_leak_into_next_model(self):
+        from safetensors.torch import save_file
+
+        def make_model():
+            return nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 64), nn.Linear(64, 64))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            weights_location = f"{tmp_dir}/model.safetensors"
+            save_file(make_model().state_dict(), weights_location)
+            bnb_quantization_config = BnbQuantizationConfig(load_in_4bit=True)
+
+            def load(device_map):
+                with init_empty_weights():
+                    model = make_model()
+                return load_and_quantize_model(
+                    model,
+                    bnb_quantization_config,
+                    weights_location=weights_location,
+                    device_map=device_map,
+                    offload_folder=tmp_dir,
+                )
+
+            # The last layer is skipped by default; offload the middle one
+            model_a = load({"0": torch_device, "1": "cpu", "2": torch_device})
+            assert type(model_a[1]) is nn.Linear
+
+            model_b = load({"": torch_device})
+            assert type(model_b[1]) is not nn.Linear
+            assert bnb_quantization_config.skip_modules is None
+            assert bnb_quantization_config.keep_in_fp32_modules is None
 
 
 @require_cuda
@@ -148,11 +198,10 @@ class MixedInt8EmptyModelTest(AccelerateTestCase):
         self.model_fp16.get_memory_footprint()
         self.model_8bit.get_memory_footprint()
 
+        modules_not_converted = get_keys_to_not_convert(self.model_fp16)
+
         for name, module in self.model_8bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                modules_not_converted = (
-                    self.bnb_quantization_config.keep_in_fp32_modules + self.bnb_quantization_config.skip_modules
-                )
                 if name not in modules_not_converted:
                     assert module.weight.dtype == torch.int8
 
@@ -592,11 +641,10 @@ class MixedInt8LoaddedModelTest(unittest.TestCase):
         self.model_fp16.get_memory_footprint()
         self.model_8bit.get_memory_footprint()
 
+        modules_not_converted = get_keys_to_not_convert(self.model_fp16)
+
         for name, module in self.model_8bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                modules_not_converted = (
-                    self.bnb_quantization_config.keep_in_fp32_modules + self.bnb_quantization_config.skip_modules
-                )
                 if name not in modules_not_converted:
                     assert module.weight.dtype == torch.int8
 
@@ -728,13 +776,11 @@ class Bnb4BitEmptyModelTest(unittest.TestCase):
         self.model_fp16.get_memory_footprint()
         self.model_4bit.get_memory_footprint()
 
+        modules_not_converted = get_keys_to_not_convert(self.model_fp16)
+
         for name, module in self.model_4bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                if (
-                    name
-                    not in self.bnb_quantization_config.keep_in_fp32_modules
-                    + self.bnb_quantization_config.skip_modules
-                ):
+                if name not in modules_not_converted:
                     # 4-bit parameters are packed in uint8 variables
                     assert module.weight.dtype == torch.uint8
 
@@ -951,13 +997,11 @@ class Bnb4BitTestLoadedModel(unittest.TestCase):
         self.model_fp16.get_memory_footprint()
         self.model_4bit.get_memory_footprint()
 
+        modules_not_converted = get_keys_to_not_convert(self.model_fp16)
+
         for name, module in self.model_4bit.named_modules():
             if isinstance(module, torch.nn.Linear):
-                if (
-                    name
-                    not in self.bnb_quantization_config.keep_in_fp32_modules
-                    + self.bnb_quantization_config.skip_modules
-                ):
+                if name not in modules_not_converted:
                     # 4-bit parameters are packed in uint8 variables
                     assert module.weight.dtype == torch.uint8
 
