@@ -17,12 +17,40 @@ import pickle
 import torch
 
 from accelerate import Accelerator
-from accelerate.test_utils import require_cpu, require_fp16, require_non_cpu
+from accelerate.optimizer import AcceleratedOptimizer
+from accelerate.scheduler import AcceleratedScheduler
+from accelerate.test_utils import require_cpu, require_cuda, require_fp16, require_non_cpu
 from accelerate.test_utils.testing import AccelerateTestCase
+
+
+def check_amp_scheduler_step(device):
+    Accelerator(cpu=device == "cpu")
+    for fused in (False, True):
+        param = torch.nn.Parameter(torch.ones(4, device=device))
+        raw = torch.optim.AdamW([param], lr=0.1, fused=fused)
+        scaler = torch.amp.GradScaler(device)
+        optimizer = AcceleratedOptimizer(raw, scaler=scaler)
+        lr = torch.optim.lr_scheduler.StepLR(raw, step_size=1, gamma=0.5)
+        scheduler = AcceleratedScheduler(lr, optimizer, split_batches=True)
+
+        for overflow, expected_lr in [(False, 0.05), (True, 0.05), (False, 0.025)]:
+            optimizer.zero_grad()
+            scaler.scale(param.sum()).backward()
+            if overflow:
+                param.grad[0] = torch.inf
+            before = param.detach().clone()
+            optimizer.step()
+            scheduler.step()
+            assert torch.equal(param, before) == overflow
+            assert optimizer.step_was_skipped is overflow
+            assert raw.param_groups[0]["lr"] == expected_lr
 
 
 @require_cpu
 class CPUOptimizerTester(AccelerateTestCase):
+    def test_amp_scheduler_step(self):
+        check_amp_scheduler_step("cpu")
+
     def test_accelerated_optimizer_pickling(self):
         model = torch.nn.Linear(10, 10)
         optimizer = torch.optim.SGD(model.parameters(), 0.1)
@@ -37,6 +65,10 @@ class CPUOptimizerTester(AccelerateTestCase):
 @require_fp16
 @require_non_cpu
 class OptimizerTester(AccelerateTestCase):
+    @require_cuda
+    def test_amp_scheduler_step(self):
+        check_amp_scheduler_step("cuda")
+
     def test_accelerated_optimizer_step_was_skipped(self):
         model = torch.nn.Linear(5, 5)
         optimizer = torch.optim.SGD(model.parameters(), 0.1)
