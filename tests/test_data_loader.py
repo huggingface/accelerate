@@ -700,6 +700,19 @@ class DataLoaderTester(AccelerateTestCase):
         test_sampler_epoch(DataLoaderShard)
         test_sampler_epoch(DataLoaderDispatcher)
 
+    def test_skip_first_batches_set_epoch_reaches_sharded_sampler(self):
+        # With several processes, the resumed dataloader wraps the sampler in `SkipBatchSampler` and
+        # `BatchSamplerShard`: `set_epoch` must still reach it
+        dataset = list(range(16))
+        sampler = SeedableRandomSampler(dataset)
+        dataloader = prepare_data_loader(
+            DataLoader(dataset, batch_size=2, sampler=sampler), num_processes=2, process_index=0
+        )
+        resumed = skip_first_batches(dataloader, num_batches=1)
+        resumed.set_epoch(1)
+
+        assert sampler.epoch == 1
+
     def test_skip_first_batches_preserves_configuration(self):
         dataset = list(range(16))
         for dataloader_cls in (DataLoaderShard, DataLoaderDispatcher):
