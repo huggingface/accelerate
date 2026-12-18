@@ -405,6 +405,50 @@ class DataLoaderStateMixin:
         self.gradient_state._remove_dataloader(self)
 
 
+def _reseed_before_first_fetch(dataloader_iter):
+    """
+    Reseed the default CPU generator after the sampler has produced the indices of the first resumed batch and before
+    that batch is fetched. Draws made while the iterator is created and while the sampler runs (such as the seed of a
+    `RandomSampler` without its own generator) then match the uninterrupted epoch, while draws made by the dataset or
+    `collate_fn` of the first resumed batch come from a different stream and are not repeated by later batches.
+    """
+
+    def reseed():
+        # Draws made inside the `fork_rng` guard are rolled back on exit, so if they continued the restored stream, the
+        # first resumed batch would use values that later draws repeat. Seed from a hash of the current state instead.
+        seed = zlib.crc32(torch.get_rng_state().numpy().tobytes())
+        torch.default_generator.manual_seed(seed)
+
+    fetcher = getattr(dataloader_iter, "_dataset_fetcher", None)
+    if fetcher is None or not hasattr(dataloader_iter, "_next_index"):
+        # With worker processes the sampler runs while the iterator is created, so it has already drawn.
+        reseed()
+        return
+
+    # Single process: the sampler runs on the first `next()`, right before the batch is fetched.
+    next_index = dataloader_iter._next_index
+    fetch = fetcher.fetch
+    pending = False
+    reseeded = False
+
+    def _next_index():
+        nonlocal pending
+        index = next_index()
+        pending = not reseeded
+        return index
+
+    def _fetch(possibly_batched_index):
+        nonlocal pending, reseeded
+        if pending:
+            pending = False
+            reseeded = True
+            reseed()
+        return fetch(possibly_batched_index)
+
+    dataloader_iter._next_index = _next_index
+    fetcher.fetch = _fetch
+
+
 class DataLoaderAdapter:
     """
     A class which wraps around a PyTorch `DataLoader` (or variants of it) to be used with the `Accelerator`. For
@@ -577,12 +621,9 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
         # checkpoint was saved, so the restored RNG state already includes those draws. Don't draw them again.
         resume_mid_epoch, self._resume_mid_epoch = self._resume_mid_epoch, False
         with torch.random.fork_rng(devices=[], enabled=resume_mid_epoch):
-            if resume_mid_epoch:
-                # Draws made here are rolled back on exit, so if they continued the restored stream, the first resumed
-                # batch would use values that later draws repeat. Seed from a hash of the current state to change them.
-                seed = zlib.crc32(torch.get_rng_state().numpy().tobytes())
-                torch.default_generator.manual_seed(seed)
             dataloader_iter = self.base_dataloader.__iter__()
+            if resume_mid_epoch:
+                _reseed_before_first_fetch(dataloader_iter)
             # We iterate one batch ahead to check when we are at the end
             try:
                 current_batch = next(dataloader_iter)

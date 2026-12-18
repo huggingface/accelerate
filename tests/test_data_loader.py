@@ -729,6 +729,23 @@ class DataLoaderTester(AccelerateTestCase):
             values = [batch.item() for batch in skip_first_batches(dataloader, num_batches=1)]
         assert len(set(values)) == len(values), values
 
+    @parameterized.expand([(0,), (2,)])
+    def test_skip_first_batches_keeps_shuffled_order(self, num_workers):
+        # Resuming with the RNG state from the start of the epoch must replay the same shuffle, so the skipped
+        # batches are the ones already seen and no sample is repeated or missed.
+        dataloader = DataLoaderShard(list(range(32)), batch_size=4, shuffle=True, num_workers=num_workers)
+        torch.manual_seed(42)
+        epoch_rng_state = torch.get_rng_state()
+        expected = [index for batch in dataloader for index in batch.tolist()]
+
+        torch.set_rng_state(epoch_rng_state)
+        iterator = iter(dataloader)
+        seen = [index for _ in range(3) for index in next(iterator).tolist()]
+
+        torch.set_rng_state(epoch_rng_state)
+        resumed = skip_first_batches(dataloader, num_batches=3)
+        assert seen + [index for batch in resumed for index in batch.tolist()] == expected
+
     @require_datasets
     def test_iterable_dataset_native_sharding_when_n_shards_equals_num_processes(self):
         """When n_shards == num_processes, native HF dataset sharding should be used."""
