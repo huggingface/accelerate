@@ -708,6 +708,44 @@ class DataLoaderTester(AccelerateTestCase):
             assert new_dataloader._drop_last is True
             assert new_dataloader._non_blocking is True
 
+    def test_skip_first_batches_keeps_rng_in_step(self):
+        # The uninterrupted run created its iterator before the checkpoint, so resuming must not draw from the RNG again.
+        dataloader = DataLoaderShard(list(range(16)), batch_size=4)
+        iterator = iter(dataloader)
+        next(iterator)
+        next(iterator)
+        rng_state = torch.get_rng_state()
+        expected = [(batch.tolist(), torch.rand(1).item()) for batch in iterator]
+
+        torch.set_rng_state(rng_state)
+        resumed = skip_first_batches(dataloader, num_batches=2)
+        assert [(batch.tolist(), torch.rand(1).item()) for batch in resumed] == expected
+
+    def test_skip_first_batches_does_not_replay_collate_rng(self):
+        # The first resumed batch is collated inside the RNG guard, so its draws must not repeat in later batches.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(123)
+            dataloader = DataLoaderShard(list(range(5)), batch_size=1, collate_fn=lambda batch: torch.rand(1))
+            values = [batch.item() for batch in skip_first_batches(dataloader, num_batches=1)]
+        assert len(set(values)) == len(values), values
+
+    @parameterized.expand([(0,), (2,)])
+    def test_skip_first_batches_keeps_shuffled_order(self, num_workers):
+        # Resuming with the RNG state from the start of the epoch must replay the same shuffle, so the skipped
+        # batches are the ones already seen and no sample is repeated or missed.
+        dataloader = DataLoaderShard(list(range(32)), batch_size=4, shuffle=True, num_workers=num_workers)
+        torch.manual_seed(42)
+        epoch_rng_state = torch.get_rng_state()
+        expected = [index for batch in dataloader for index in batch.tolist()]
+
+        torch.set_rng_state(epoch_rng_state)
+        iterator = iter(dataloader)
+        seen = [index for _ in range(3) for index in next(iterator).tolist()]
+
+        torch.set_rng_state(epoch_rng_state)
+        resumed = skip_first_batches(dataloader, num_batches=3)
+        assert seen + [index for batch in resumed for index in batch.tolist()] == expected
+
     @require_datasets
     def test_iterable_dataset_native_sharding_when_n_shards_equals_num_processes(self):
         """When n_shards == num_processes, native HF dataset sharding should be used."""
@@ -753,6 +791,22 @@ class DataLoaderTester(AccelerateTestCase):
 
 
 class StatefulDataLoaderTester(AccelerateTestCase):
+    @require_torchdata_stateful_dataloader
+    def test_load_state_dict_keeps_rng_in_step(self):
+        # The uninterrupted run created its iterator before the checkpoint, so resuming must not draw from the RNG again.
+        dataloader = DataLoaderShard(list(range(16)), batch_size=4, use_stateful_dataloader=True)
+        iterator = iter(dataloader)
+        next(iterator)
+        next(iterator)
+        state_dict = dataloader.state_dict()
+        rng_state = torch.get_rng_state()
+        expected = [(batch.tolist(), torch.rand(1).item()) for batch in iterator]
+
+        resumed = DataLoaderShard(list(range(16)), batch_size=4, use_stateful_dataloader=True)
+        resumed.load_state_dict(state_dict)
+        torch.set_rng_state(rng_state)
+        assert [(batch.tolist(), torch.rand(1).item()) for batch in resumed] == expected
+
     @require_torchdata_stateful_dataloader
     def test_skip_data_loader(self):
         dataloader = SkipDataLoader(list(range(16)), batch_size=4, skip_batches=2, use_stateful_dataloader=True)
