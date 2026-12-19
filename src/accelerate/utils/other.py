@@ -294,8 +294,8 @@ def extract_model_from_parallel(
             The model to extract.
         keep_fp32_wrapper (`bool`, *optional*):
             Whether to remove mixed precision hooks from the model.
-        keep_torch_compile (`bool`, *optional*):
-            Whether to unwrap compiled model.
+        keep_torch_compile (`bool`, *optional*, defaults to `True`):
+            Whether to keep the `torch.compile` wrapper when removing distributed wrappers.
         recursive (`bool`, *optional*, defaults to `False`):
             Whether to recursively extract all cases of `module.module` from `model` as well as unwrap child sublayers
             recursively, not just the top-level distributed containers.
@@ -330,6 +330,8 @@ def extract_model_from_parallel(
 
     while isinstance(model, options):
         model = model.module
+        if not keep_torch_compile and is_compiled_module(model):
+            model = model._orig_mod
 
     if recursive:
         # This is needed in cases such as using FSDPv2 on XLA

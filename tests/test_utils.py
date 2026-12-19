@@ -264,6 +264,9 @@ class UtilsTester(unittest.TestCase):
 
         assert compiled_model._orig_mod == compiled_model_unwrapped._orig_mod
 
+        parallel_model = torch.nn.DataParallel(compiled_model)
+        assert extract_model_from_parallel(parallel_model) is compiled_model
+
     def test_dynamo_extract_model_remove_torch_compile(self):
         model = RegressionModel()
         compiled_model = torch.compile(model)
@@ -274,6 +277,9 @@ class UtilsTester(unittest.TestCase):
         compiled_model_unwrapped = extract_model_from_parallel(distributed_compiled_model, keep_torch_compile=False)
 
         assert compiled_model._orig_mod == compiled_model_unwrapped
+
+        parallel_model = torch.nn.DataParallel(compiled_model)
+        assert extract_model_from_parallel(parallel_model, keep_torch_compile=False) is model
 
     def test_find_device(self):
         assert find_device([1, "a", torch.tensor([1, 2, 3])]) == torch.device("cpu")
