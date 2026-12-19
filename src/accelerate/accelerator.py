@@ -1773,15 +1773,35 @@ class Accelerator:
         # Ensure we can't double wrap a model. A model prepared for evaluation only was not wrapped for distributed
         # training, so it still needs to go through the training preparation below.
         prepared_for_eval_only = getattr(model, "_is_accelerate_prepared_for_eval_only", False)
-        if getattr(model, "_is_accelerate_prepared", False) and (evaluation_mode or not prepared_for_eval_only):
-            if model not in self._models:
+        uses_ddp = self.distributed_type == DistributedType.MULTI_CPU or (
+            self.multi_device and not (self.parallelism_config and self.parallelism_config.tp_enabled)
+        )
+        # A model prepared for evaluation only and then prepared for training while it has no trainable parameters
+        # (for example a frozen teacher) is not wrapped for distributed training yet, but nothing else needs to be
+        # redone until it has trainable parameters again.
+        still_frozen_eval_model = (
+            prepared_for_eval_only
+            and not evaluation_mode
+            and uses_ddp
+            and not any(p.requires_grad for p in model.parameters())
+            and not self._is_distributed_wrapped(model)
+        )
+        if getattr(model, "_is_accelerate_prepared", False) and (
+            evaluation_mode or not prepared_for_eval_only or still_frozen_eval_model
+        ):
+            if not self._is_model_registered(model):
                 self._models.append(model)
             return model
 
         if prepared_for_eval_only:
-            # Already registered and placed on the device by the evaluation preparation
+            # Already placed on the device by the evaluation preparation
             device_placement = False
-        else:
+            # Unwrap torch.compile so that distributed wrappers are applied to the original model and compilation
+            # happens last, as it does when the model is prepared for training directly.
+            model = extract_model_from_parallel(model, keep_torch_compile=False)
+        # Register the model, unless it is still registered from the evaluation preparation (free_memory() clears
+        # self._models, so it may need to be registered again).
+        if not prepared_for_eval_only or not self._is_model_registered(model):
             self._models.append(model)
 
         # TODO: Look at enabling native TP training directly with a proper config
@@ -2036,10 +2056,13 @@ class Accelerator:
                     del self._models[-2]
                 self._models[-1] = model
             elif self.distributed_type == DistributedType.MULTI_CPU:
-                kwargs = self.ddp_handler.to_kwargs() if self.ddp_handler else {}
-                model = torch.nn.parallel.DistributedDataParallel(model, **kwargs)
-                if self.ddp_handler is not None:
-                    self.ddp_handler.register_comm_hook(model)
+                # Like the multi-GPU path above, skip DDP while the model has no trainable parameters (for example a
+                # frozen teacher). Such a model stays marked as evaluation-only so it is wrapped once it is unfrozen.
+                if not prepared_for_eval_only or any(p.requires_grad for p in model.parameters()):
+                    kwargs = self.ddp_handler.to_kwargs() if self.ddp_handler else {}
+                    model = torch.nn.parallel.DistributedDataParallel(model, **kwargs)
+                    if self.ddp_handler is not None:
+                        self.ddp_handler.register_comm_hook(model)
             elif self.distributed_type == DistributedType.XLA and self.state.fork_launched:
                 model = xmp.MpModelWrapper(model).to(self.device)
         # Now we can apply the FP8 autocast
@@ -2052,8 +2075,39 @@ class Accelerator:
             else:
                 model = torch.compile(model, **self.state.dynamo_plugin.to_kwargs())
         model._is_accelerate_prepared = True
-        model._is_accelerate_prepared_for_eval_only = evaluation_mode
+        model._is_accelerate_prepared_for_eval_only = evaluation_mode or (
+            prepared_for_eval_only
+            and uses_ddp
+            and not any(p.requires_grad for p in model.parameters())
+            and not self._is_distributed_wrapped(model)
+        )
         return model
+
+    def _is_model_registered(self, model):
+        """
+        Whether the model, or the original model it wraps (DistributedDataParallel, torch.compile, ...), is already
+        tracked in self._models.
+        """
+        if any(registered is model for registered in self._models):
+            return True
+        unwrapped = extract_model_from_parallel(model, keep_torch_compile=False)
+        return any(
+            extract_model_from_parallel(registered, keep_torch_compile=False) is unwrapped
+            for registered in self._models
+        )
+
+    @staticmethod
+    def _is_distributed_wrapped(model):
+        """
+        Whether the model is wrapped for distributed training (DistributedDataParallel, FSDP, DeepSpeed, ...).
+        """
+        from torch.nn.parallel import DistributedDataParallel
+
+        uncompiled = extract_model_from_parallel(model, keep_fp32_wrapper=True, keep_torch_compile=False)
+        if isinstance(uncompiled, DistributedDataParallel):
+            return True
+        # FSDP, DeepSpeed and similar containers are stripped by extract_model_from_parallel
+        return extract_model_from_parallel(uncompiled) is not uncompiled
 
     def _prepare_ao(self, *args):
         if not is_torchao_available():
