@@ -330,6 +330,12 @@ class ClusterConfigTester(unittest.TestCase):
         assert config.num_processes == 2
         assert config.enable_cpu_affinity is True
 
+    def test_load_config_from_path(self):
+        config = load_config_from_file(self.test_config_path / "latest.yaml")
+
+        assert isinstance(config, ClusterConfig)
+        assert config.distributed_type == "NO"
+
     def test_sagemaker_config(self):
         config = SageMakerConfig(
             compute_environment="AMAZON_SAGEMAKER",
