@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -102,6 +103,30 @@ class AccelerateLauncherTester(unittest.TestCase):
             with self.subTest(config_file=config):
                 args = self.parser.parse_args(["--config_file", str(config), str(self.test_file_path)])
                 launch_command(args)
+
+    @run_first
+    def test_cpu_ignores_config_file(self):
+        config = ClusterConfig(
+            compute_environment="LOCAL_MACHINE",
+            distributed_type="MULTI_GPU",
+            mixed_precision="no",
+            use_cpu=False,
+            num_processes=2,
+            num_machines=1,
+            gpu_ids="all",
+            main_training_function="main",
+            debug=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = Path(tmp_dir) / "multi_gpu.yaml"
+            config.to_yaml_file(config_path)
+            args = self.parser.parse_args(["--cpu", "--config_file", str(config_path), str(self.test_file_path)])
+            args, _, _ = _validate_launch_command(args)
+
+        self.assertTrue(args.cpu)
+        self.assertTrue(args.use_cpu)
+        self.assertFalse(args.multi_gpu)
+        self.assertEqual(args.num_processes, 1)
 
     @run_first
     def test_invalid_keys(self):
