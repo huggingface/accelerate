@@ -166,3 +166,53 @@ def _frozen_teacher_after_evaluation():
     assert torch.allclose(grads[0], grads[1]), grads
     assert accelerator.prepare_model(teacher) is teacher
     assert len(accelerator._models) == 2
+
+
+def _caller_compiled_model_after_evaluation():
+    accelerator = Accelerator(dynamo_backend="no")
+    original_model = torch.nn.Linear(1, 1, bias=False)
+    calls = [0]
+
+    def counting_backend(gm, example_inputs):
+        calls[0] += 1
+        return gm.forward
+
+    compiled = torch.compile(original_model, backend=counting_backend)
+    model = accelerator.prepare_model(compiled, evaluation_mode=True)
+    assert model is compiled
+    model = accelerator.prepare(model)
+    # The caller's torch.compile wrapper is kept, as it is when the model is prepared for training directly
+    assert accelerator.unwrap_model(model) is compiled
+    assert isinstance(model, torch.nn.parallel.DistributedDataParallel), type(model)
+    assert len(accelerator._models) == 1
+
+    calls[0] = 0
+    loss = (model(torch.ones(1, 1)) - (1 + 2 * accelerator.process_index)).square().mean() / 2
+    assert calls[0] == 1, calls
+    accelerator.backward(loss)
+    grads = accelerator.gather(original_model.weight.grad.detach()).flatten()
+    assert torch.allclose(grads[0], grads[1]), grads
+
+
+@require_cpu
+class CallerCompiledModelAfterEvaluationTester(unittest.TestCase):
+    def setUp(self):
+        from accelerate.state import AcceleratorState, PartialState
+
+        AcceleratorState._reset_state(True)
+        PartialState._reset_state()
+
+    def tearDown(self):
+        self.setUp()
+
+    def test_caller_compiled_model_kept_on_single_process(self):
+        # With dynamo_backend="no", a torch.compile wrapper supplied by the caller must survive
+        # prepare_model(evaluation_mode=True) followed by prepare()
+        accelerator = Accelerator(cpu=True)
+        compiled = torch.compile(torch.nn.Linear(1, 1), backend="eager")
+        model = accelerator.prepare_model(compiled, evaluation_mode=True)
+        self.assertIs(accelerator.prepare(model), compiled)
+        self.assertEqual(len(accelerator._models), 1)
+
+    def test_caller_compiled_model_kept_on_multi_cpu(self):
+        debug_launcher(_caller_compiled_model_after_evaluation)

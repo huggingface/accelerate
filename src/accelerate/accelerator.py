@@ -1798,7 +1798,10 @@ class Accelerator:
             device_placement = False
             # Unwrap torch.compile so that distributed wrappers are applied to the original model and compilation
             # happens last, as it does when the model is prepared for training directly.
-            model = extract_model_from_parallel(model, keep_torch_compile=False)
+            # Only when Accelerate compiles the model itself: a wrapper supplied by the caller is kept, as it is when
+            # the model is prepared for training directly.
+            if self.state.dynamo_plugin.backend != DynamoBackend.NO:
+                model = extract_model_from_parallel(model, keep_torch_compile=False)
         # Register the model, unless it is still registered from the evaluation preparation (free_memory() clears
         # self._models, so it may need to be registered again).
         if not prepared_for_eval_only or not self._is_model_registered(model):
