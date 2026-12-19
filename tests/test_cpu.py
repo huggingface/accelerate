@@ -14,7 +14,9 @@
 
 import unittest
 
-from accelerate import debug_launcher
+import torch
+
+from accelerate import Accelerator, debug_launcher
 from accelerate.test_utils import require_cpu, test_ops, test_script
 
 
@@ -25,3 +27,29 @@ class MultiCPUTester(unittest.TestCase):
 
     def test_ops(self):
         debug_launcher(test_ops.main)
+
+
+def _prepare_model_after_evaluation(eval_first):
+    accelerator = Accelerator()
+    model = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.zeros_(model.weight)
+    if eval_first:
+        model = accelerator.prepare_model(model, evaluation_mode=True)
+        assert accelerator.prepare_model(model, evaluation_mode=True) is model
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.25)
+    model, optimizer = accelerator.prepare(model, optimizer)
+    assert isinstance(model, torch.nn.parallel.DistributedDataParallel)
+    assert len(accelerator._models) == 1
+    loss = (model(torch.ones(1, 1)) - (1 + 2 * accelerator.process_index)).square().mean() / 2
+    accelerator.backward(loss)
+    optimizer.step()
+    weights = accelerator.gather(next(model.parameters()).detach()).flatten()
+    assert torch.allclose(weights, torch.full_like(weights, 0.5)), weights
+
+
+@require_cpu
+class PrepareModelAfterEvaluationTester(unittest.TestCase):
+    def test_prepare_after_evaluation_wraps_in_ddp(self):
+        # Regression test for https://github.com/huggingface/accelerate/issues/4660
+        debug_launcher(_prepare_model_after_evaluation, args=(False,))
+        debug_launcher(_prepare_model_after_evaluation, args=(True,))

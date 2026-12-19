@@ -1770,13 +1770,19 @@ class Accelerator:
                 and not model_has_dtensor(model)
             )
 
-        # Ensure we can't double wrap a model
-        if getattr(model, "_is_accelerate_prepared", False):
+        # Ensure we can't double wrap a model. A model prepared for evaluation only was not wrapped for distributed
+        # training, so it still needs to go through the training preparation below.
+        prepared_for_eval_only = getattr(model, "_is_accelerate_prepared_for_eval_only", False)
+        if getattr(model, "_is_accelerate_prepared", False) and (evaluation_mode or not prepared_for_eval_only):
             if model not in self._models:
                 self._models.append(model)
             return model
 
-        self._models.append(model)
+        if prepared_for_eval_only:
+            # Already registered and placed on the device by the evaluation preparation
+            device_placement = False
+        else:
+            self._models.append(model)
 
         # TODO: Look at enabling native TP training directly with a proper config
         if (
@@ -1789,7 +1795,8 @@ class Accelerator:
                 " Please rerun your script specifying `--num_processes=1` or by launching with `python {{myscript.py}}`."
             )
 
-        if self.native_amp:
+        # Mixed precision and FP8 were already applied during the evaluation preparation
+        if self.native_amp and not prepared_for_eval_only:
             model._original_forward = model.forward
             autocast_context = get_mixed_precision_context_manager(self.native_amp, self.autocast_handler)
             if not hasattr(model.forward, "__func__"):
@@ -1802,7 +1809,7 @@ class Accelerator:
                 model.forward = MethodType(convert_outputs_to_fp32(model.forward.__func__), model)
 
         # We prepare TE after, allowing for bf16 autocast to happen first
-        if self.fp8_backend == FP8BackendType.TE and not self.delayed_fp8_autocast:
+        if self.fp8_backend == FP8BackendType.TE and not self.delayed_fp8_autocast and not prepared_for_eval_only:
             model = apply_fp8_autowrap(model, self.te_recipe_handler)
 
         if (getattr(model, "is_loaded_in_8bit", False) or getattr(model, "is_loaded_in_4bit", False)) and getattr(
@@ -2036,7 +2043,7 @@ class Accelerator:
             elif self.distributed_type == DistributedType.XLA and self.state.fork_launched:
                 model = xmp.MpModelWrapper(model).to(self.device)
         # Now we can apply the FP8 autocast
-        if self.fp8_backend == FP8BackendType.TE and self.delayed_fp8_autocast:
+        if self.fp8_backend == FP8BackendType.TE and self.delayed_fp8_autocast and not prepared_for_eval_only:
             model = apply_fp8_autowrap(model, self.te_recipe_handler)
         # torch.compile should be called last and only if the model isn't already compiled
         if self.state.dynamo_plugin.backend != DynamoBackend.NO and not is_compiled_module(model):
@@ -2045,6 +2052,7 @@ class Accelerator:
             else:
                 model = torch.compile(model, **self.state.dynamo_plugin.to_kwargs())
         model._is_accelerate_prepared = True
+        model._is_accelerate_prepared_for_eval_only = evaluation_mode
         return model
 
     def _prepare_ao(self, *args):
