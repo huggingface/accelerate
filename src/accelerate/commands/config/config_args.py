@@ -52,7 +52,7 @@ def load_config_from_file(config_file):
     else:
         config_file = default_config_file
     with open(config_file, encoding="utf-8") as f:
-        if config_file.endswith(".json"):
+        if os.fspath(config_file).endswith(".json"):
             if (
                 json.load(f).get("compute_environment", ComputeEnvironment.LOCAL_MACHINE)
                 == ComputeEnvironment.LOCAL_MACHINE
