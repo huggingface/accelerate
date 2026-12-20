@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 import unittest
 
 import torch
@@ -100,8 +101,43 @@ class MultiDeviceTester(unittest.TestCase):
         with patch_environment(**env_kwargs):
             execute_subprocess_async(cmd)
 
+    @run_first
+    @require_multi_device
+    @require_non_torch_xla
+    def test_prepare_model_after_evaluation(self):
+        """
+        Regression test for https://github.com/huggingface/accelerate/issues/4660 on multiple devices: a model prepared
+        with evaluation_mode=True and then prepared for training must be wrapped in DistributedDataParallel, as it is
+        when it is prepared for training directly.
+        """
+        print(f"Found {device_count} {torch_device} devices.")
+        cmd = DEFAULT_LAUNCH_COMMAND + [inspect.getfile(self.__class__)]
+        with patch_environment(omp_num_threads=1, prepare_model_after_evaluation=True):
+            execute_subprocess_async(cmd)
 
-if __name__ == "__main__":
+
+if __name__ == "__main__" and os.environ.get("PREPARE_MODEL_AFTER_EVALUATION", "False") == "True":
+    # Regression test for https://github.com/huggingface/accelerate/issues/4660 on multiple devices
+    accelerator = Accelerator()
+    model = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.zeros_(model.weight)
+    model = accelerator.prepare_model(model, evaluation_mode=True)
+    # Evaluation preparation does not wrap the model for distributed training
+    assert not isinstance(model, torch.nn.parallel.DistributedDataParallel), type(model)
+    assert accelerator.prepare_model(model, evaluation_mode=True) is model
+    # Preparing it for training afterwards must apply the DistributedDataParallel wrap
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.25)
+    model, optimizer = accelerator.prepare(model, optimizer)
+    assert isinstance(model, torch.nn.parallel.DistributedDataParallel), type(model)
+    assert len(accelerator._models) == 1, len(accelerator._models)
+    inputs = torch.ones(1, 1, device=accelerator.device)
+    loss = (model(inputs) - (1 + 2 * accelerator.process_index)).square().mean() / 2
+    accelerator.backward(loss)
+    optimizer.step()
+    # Each process sees a different target, so the weights only match if gradients were synchronized
+    weights = accelerator.gather(next(model.parameters()).detach()).flatten()
+    assert torch.allclose(weights, torch.full_like(weights, 0.5)), weights
+elif __name__ == "__main__":
     accelerator = Accelerator()
     shape = (accelerator.state.process_index + 2, 10)
     tensor = torch.randint(0, 10, shape).to(accelerator.device)
