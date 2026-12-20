@@ -1109,6 +1109,20 @@ def multi_gpu_launcher(args):
         _run_torchrun(args)
 
 
+def _write_deepspeed_env(current_env: dict[str, str], env_name: str) -> None:
+    """Append the launcher's environment to the file DeepSpeed reads on every node.
+
+    The file carries the launching user's environment, which can hold tokens, so it is kept readable by that user
+    only: created with mode 0o600, and one left behind by an earlier run is tightened as well.
+    """
+    env_fd = os.open(env_name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(env_fd, "a") as f:
+        os.chmod(env_name, 0o600)
+        valid_env_items = convert_dict_to_env_variables(current_env)
+        if len(valid_env_items) > 1:
+            f.writelines(valid_env_items)
+
+
 def deepspeed_launcher(args):
     if not is_deepspeed_available():
         raise ImportError("DeepSpeed is not installed => run `pip3 install deepspeed` or build it from source.")
@@ -1129,10 +1143,7 @@ def deepspeed_launcher(args):
             logger.warning(message)
 
     if args.num_machines > 1 and args.deepspeed_multinode_launcher != DEEPSPEED_MULTINODE_LAUNCHERS[1]:
-        with open(DEEPSPEED_ENVIRONMENT_NAME, "a") as f:
-            valid_env_items = convert_dict_to_env_variables(current_env)
-            if len(valid_env_items) > 1:
-                f.writelines(valid_env_items)
+        _write_deepspeed_env(current_env, DEEPSPEED_ENVIRONMENT_NAME)
 
         _run_subprocess(cmd, current_env, args.quiet)
     else:

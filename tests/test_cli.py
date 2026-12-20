@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+import stat
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +26,12 @@ import accelerate.commands.env as accelerate_env_cmd
 import accelerate.commands.test as accelerate_test_cmd
 from accelerate.commands.config.config_args import BaseConfig, ClusterConfig, SageMakerConfig, load_config_from_file
 from accelerate.commands.estimate import add_timm_hub_prefix, estimate_command, estimate_command_parser, gather_data
-from accelerate.commands.launch import _validate_launch_command, launch_command, launch_command_parser
+from accelerate.commands.launch import (
+    _validate_launch_command,
+    _write_deepspeed_env,
+    launch_command,
+    launch_command_parser,
+)
 from accelerate.commands.to_fsdp2 import (
     convert_config_to_fsdp2,
     to_fsdp2_command,
@@ -102,6 +109,16 @@ class AccelerateLauncherTester(unittest.TestCase):
             with self.subTest(config_file=config):
                 args = self.parser.parse_args(["--config_file", str(config), str(self.test_file_path)])
                 launch_command(args)
+
+    @run_first
+    def test_deepspeed_env_file_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_path = Path(tmp_dir) / ".deepspeed_env"
+            with patch_environment(hf_token="hf_secretvalue123"):
+                _write_deepspeed_env(os.environ.copy(), str(env_path))
+
+            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            self.assertIn("HF_TOKEN=hf_secretvalue123", env_path.read_text())
 
     @run_first
     def test_invalid_keys(self):
