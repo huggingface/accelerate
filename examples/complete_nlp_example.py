@@ -188,11 +188,11 @@ def training_function(config, args):
 
         if "epoch" in training_difference:
             starting_epoch = int(training_difference.replace("epoch_", "")) + 1
+            overall_step = starting_epoch * len(train_dataloader)
             resume_step = None
         else:
-            resume_step = int(training_difference.replace("step_", ""))
-            starting_epoch = resume_step // len(train_dataloader)
-            resume_step -= starting_epoch * len(train_dataloader)
+            overall_step = int(training_difference.replace("step_", ""))
+            starting_epoch, resume_step = divmod(overall_step, len(train_dataloader))
 
     # Now we train the model
     for epoch in range(starting_epoch, num_epochs):
@@ -205,7 +205,6 @@ def training_function(config, args):
                 active_dataloader = accelerator.skip_first_batches(train_dataloader, resume_step)
             else:
                 active_dataloader = train_dataloader
-            overall_step += resume_step
         else:
             # After the first iteration though, we need to go back to the original dataloader
             active_dataloader = train_dataloader
