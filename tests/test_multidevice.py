@@ -136,7 +136,7 @@ if __name__ == "__main__" and os.environ.get("PREPARE_MODEL_AFTER_EVALUATION", "
     optimizer.step()
     # Each process sees a different target, so the weights only match if gradients were synchronized
     weights = accelerator.gather(next(model.parameters()).detach()).flatten()
-    assert torch.allclose(weights, torch.full_like(weights, 0.5)), weights
+    assert torch.allclose(weights, torch.full_like(weights, accelerator.num_processes / 4)), weights
 elif __name__ == "__main__":
     accelerator = Accelerator()
     shape = (accelerator.state.process_index + 2, 10)
