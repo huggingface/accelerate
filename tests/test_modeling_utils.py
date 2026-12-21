@@ -461,6 +461,22 @@ class ModelingUtilsTester(unittest.TestCase):
             full_fname = os.path.join(tmp_dir, fname)
             torch.save(state_dict, full_fname)
 
+    def test_load_safetensors_with_cpu_device_map(self):
+        model = nn.Linear(1, 1)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            checkpoint = os.path.join(tmp_dir, "model.safetensors")
+            save_file(model.state_dict(), checkpoint, metadata={"format": "pt"})
+            for device in (torch.device("cpu"), torch.device("cpu", 0), "cpu:0"):
+                restored = nn.Linear(1, 1)
+                load_checkpoint_in_model(restored, checkpoint, device_map={"": device})
+                self.assertIsInstance(restored.weight, nn.Parameter)
+                self.assertIsInstance(restored.bias, nn.Parameter)
+                torch.testing.assert_close(restored.state_dict(), model.state_dict())
+                del restored  # Release the memory-mapped checkpoint before removing it on Windows.
+
+            device_map = {"weight": torch.device("cpu"), "bias": "disk"}
+            torch.testing.assert_close(load_state_dict(checkpoint, device_map=device_map), model.state_dict())
+
     def test_load_checkpoint_in_model(self):
         # Check with whole checkpoint
         model = ModelForTest()

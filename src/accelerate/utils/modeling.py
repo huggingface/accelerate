@@ -1617,6 +1617,18 @@ def check_device_map(model: nn.Module, device_map: dict[str, Union[int, str, tor
         )
 
 
+def _checkpoint_device(device, *, safetensors=False):
+    if isinstance(device, str) and device.startswith("cpu:"):
+        device = torch.device(device)
+    if isinstance(device, torch.device):
+        # Moving a Parameter to an indexed CPU can turn it into a plain Tensor.
+        if device.type == "cpu":
+            return "cpu"
+        if safetensors:
+            return str(device)
+    return device
+
+
 def load_state_dict(checkpoint_file, device_map=None):
     """
     Load a checkpoint from a given file. If the checkpoint is in the safetensors format and a device map is passed, the
@@ -1650,6 +1662,7 @@ def load_state_dict(checkpoint_file, device_map=None):
         if device_map is None:
             return safe_load_file(checkpoint_file)
         else:
+            device_map = {name: _checkpoint_device(device, safetensors=True) for name, device in device_map.items()}
             # if we only have one device we can load everything directly
             if len(set(device_map.values())) == 1:
                 device = list(device_map.values())[0]
@@ -1971,7 +1984,7 @@ def load_checkpoint_in_model(
                 if module_name == "" and "" not in device_map:
                     # TODO: group all errors and raise at the end.
                     raise ValueError(f"{param_name} doesn't have any device set.")
-                param_device = device_map[module_name]
+                param_device = _checkpoint_device(device_map[module_name])
                 new_dtype = dtype
                 if dtype is not None and torch.is_floating_point(param):
                     if keep_in_fp32_modules is not None and dtype == torch.float16:
