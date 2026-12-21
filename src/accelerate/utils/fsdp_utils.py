@@ -737,6 +737,16 @@ def _find_final_norm(model: torch.nn.Module) -> torch.nn.Module | None:
     return final_norm
 
 
+def _get_embedding_module(model: torch.nn.Module, accessor_name: str) -> torch.nn.Module | None:
+    accessor = getattr(model, accessor_name, None)
+    if accessor is None:
+        return None
+    try:
+        return accessor()
+    except NotImplementedError:
+        return None
+
+
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
@@ -875,8 +885,8 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
 
     # Carve embed + tail=[final_norm, lm_head] into their own units. Tail gets `False`
     # (forward-end / backward-start uses cluster, re-gather would be unhideable).
-    input_embed = getattr(model, "get_input_embeddings", lambda: None)()
-    output_embed = getattr(model, "get_output_embeddings", lambda: None)()
+    input_embed = _get_embedding_module(model, "get_input_embeddings")
+    output_embed = _get_embedding_module(model, "get_output_embeddings")
     input_weight = getattr(input_embed, "weight", None)
     output_weight = getattr(output_embed, "weight", None)
     is_weights_tied = input_weight is not None and input_weight is output_weight

@@ -172,6 +172,45 @@ class FSDP2OptimizerScalerStateTest(AccelerateTestCase):
         assert optimizer.state
 
 
+class FSDP2PrepareModelTest(AccelerateTestCase):
+    def test_model_without_embedding_accessors(self):
+        """Models that do not expose embeddings can still be prepared with FSDP2."""
+        from unittest.mock import Mock, patch
+
+        from accelerate.utils.fsdp_utils import fsdp2_prepare_model
+
+        class ModelWithoutEmbeddings(torch.nn.Sequential):
+            def get_input_embeddings(self):
+                raise NotImplementedError
+
+            def get_output_embeddings(self):
+                raise NotImplementedError
+
+        model = ModelWithoutEmbeddings(torch.nn.Linear(4, 4))
+        accelerator = Mock(
+            mixed_precision="no",
+            torch_device_mesh=None,
+            device=torch.device("cpu"),
+            is_main_process=True,
+        )
+        accelerator.state.fsdp_plugin = Mock(
+            mixed_precision_policy=None,
+            reshard_after_forward=True,
+            cpu_offload=None,
+            cpu_ram_efficient_loading=False,
+            ignored_modules=None,
+        )
+
+        with (
+            patch("torch.distributed.fsdp.fully_shard") as fully_shard,
+            patch("accelerate.utils.fsdp_utils.fsdp2_prepare_auto_wrap_policy", return_value=None),
+        ):
+            result = fsdp2_prepare_model(accelerator, model)
+
+        assert result is model
+        fully_shard.assert_called_once()
+
+
 @require_non_cpu
 @require_non_torch_xla
 class FSDPPluginIntegration(AccelerateTestCase):
