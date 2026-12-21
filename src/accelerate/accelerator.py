@@ -3967,7 +3967,9 @@ class Accelerator:
             else:
                 from deepspeed.checkpoint.utils import clone_tensors_for_torch_save
 
-                state_dict = clone_tensors_for_torch_save(self.unwrap_model(model).state_dict())
+                state_dict = clone_tensors_for_torch_save(
+                    self.unwrap_model(model, keep_torch_compile=False).state_dict()
+                )
         elif self.is_fsdp2:
             from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
@@ -3982,7 +3984,7 @@ class Accelerator:
                 state_dict = model.state_dict()
         else:
             if unwrap:
-                model = self.unwrap_model(model)
+                model = self.unwrap_model(model, keep_torch_compile=False)
             state_dict = model.state_dict()
 
         return state_dict

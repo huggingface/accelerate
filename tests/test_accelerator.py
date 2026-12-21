@@ -698,6 +698,20 @@ class AcceleratorTester(AccelerateTestCase):
 
         assert compiled_model._orig_mod == unwrapped_model
 
+    def test_get_state_dict_preserves_distributed_compiled_model(self):
+        model = create_components()[0]
+        accelerator = Accelerator()
+
+        distributed_model = torch.nn.DataParallel(model)
+        distributed_model.no_sync = lambda: None
+        distributed_compiled_model = torch.compile(distributed_model, backend="eager")
+
+        state_dict = accelerator.get_state_dict(distributed_compiled_model)
+
+        assert distributed_compiled_model._orig_mod is distributed_model
+        assert hasattr(distributed_compiled_model, "no_sync")
+        assert set(state_dict.keys()) == set(model.state_dict().keys())
+
     @parameterized.expand([True, False])
     def test_can_pickle_dataloader(self, dispatch_batches):
         """
