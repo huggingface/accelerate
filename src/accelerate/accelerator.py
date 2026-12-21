@@ -3924,7 +3924,8 @@ class Accelerator:
             model (`torch.nn.Module`):
                 A PyTorch model sent through [`Accelerator.prepare`]
             unwrap (`bool`, *optional*, defaults to `True`):
-                Whether to return the original underlying state_dict of `model` or to return the wrapped state_dict
+                Whether to return the original underlying state_dict of `model` or to return the wrapped state_dict.
+                When exporting an unwrapped compiled model, the compilation wrapper is not included in the keys.
 
         Returns:
             `dict`: The state dictionary of the model potentially without full precision.
@@ -3982,7 +3983,8 @@ class Accelerator:
                 state_dict = model.state_dict()
         else:
             if unwrap:
-                model = self.unwrap_model(model)
+                # Keeping the compilation wrapper can replace its live parallel model in place.
+                model = self.unwrap_model(model, keep_torch_compile=False)
             state_dict = model.state_dict()
 
         return state_dict

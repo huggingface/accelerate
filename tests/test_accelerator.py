@@ -698,6 +698,30 @@ class AcceleratorTester(AccelerateTestCase):
 
         assert compiled_model._orig_mod == unwrapped_model
 
+    @parameterized.expand(["get_state_dict", "save_model"])
+    def test_export_does_not_unwrap_live_compiled_model(self, export):
+        raw_model = torch.nn.Linear(2, 1)
+        parallel_model = torch.nn.DataParallel(raw_model, device_ids=[])
+        model = torch.compile(parallel_model, backend="eager")
+        accelerator = Accelerator(cpu=True)
+
+        wrapped_state = accelerator.get_state_dict(model, unwrap=False)
+        self.assertEqual(list(wrapped_state), ["_orig_mod.module.weight", "_orig_mod.module.bias"])
+
+        restored = torch.nn.Linear(2, 1)
+        if export == "get_state_dict":
+            state = accelerator.get_state_dict(model)
+        else:
+            with tempfile.TemporaryDirectory() as folder:
+                accelerator.save_model(model, folder)
+                from safetensors.torch import load_file
+
+                state = load_file(os.path.join(folder, "model.safetensors"))
+        self.assertIs(model._orig_mod, parallel_model)
+        restored.load_state_dict(state, strict=True)
+        torch.testing.assert_close(restored.weight, raw_model.weight)
+        torch.testing.assert_close(restored.bias, raw_model.bias)
+
     @parameterized.expand([True, False])
     def test_can_pickle_dataloader(self, dispatch_batches):
         """
