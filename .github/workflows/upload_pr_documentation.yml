@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@07d98817a2624c1fe067d4268e1f80d1988cfe71  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@c49e3adebffc6db303a92fd90ff7158106a1a23f  # main
     with:
       package_name: accelerate
     secrets:
