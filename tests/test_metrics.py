@@ -61,3 +61,10 @@ class MetricTester(unittest.TestCase):
         cmd = DEFAULT_LAUNCH_COMMAND + [self.test_file_path]
         with patch_environment(omp_num_threads=1, ACCELERATE_LOG_LEVEL="INFO"):
             execute_subprocess_async(cmd)
+
+
+class MeshGatherForMetricsTester(unittest.TestCase):
+    def test_gather_for_metrics_data_parallel_scope(self):
+        from accelerate.test_utils.scripts import test_gather_for_metrics_mesh
+
+        debug_launcher(test_gather_for_metrics_mesh.main, num_processes=4)

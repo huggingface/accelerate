@@ -305,8 +305,15 @@ def _tpu_gather(tensor):
     return res
 
 
-def _gpu_gather(tensor):
+def _get_gather_group_size(group=None):
+    if group is None:
+        return PartialState().num_processes
+    return torch.distributed.get_world_size(group)
+
+
+def _gpu_gather(tensor, group=None):
     state = PartialState()
+    group_size = _get_gather_group_size(group)
     # torch 2.13 renamed `all_gather_into_tensor` to `all_gather_single` and
     # deprecated the old name; prefer the new one when it exists.
     gather_op = getattr(torch.distributed, "all_gather_single", None)
@@ -331,18 +338,18 @@ def _gpu_gather(tensor):
             # and we rely on the number of items in the tensor
             # rather than its direct shape
             output_tensors = torch.empty(
-                state.num_processes * tensor.numel(),
+                group_size * tensor.numel(),
                 dtype=tensor.dtype,
                 device=state.device,
             )
-            gather_op(output_tensors, tensor)
+            gather_op(output_tensors, tensor, group=group)
             return output_tensors.view(-1, *tensor.size()[1:])
         else:
             # a backend of `None` is always CPU
             # also gloo does not support `all_gather_into_tensor`,
             # which will result in a larger memory overhead for the op
-            output_tensors = [torch.empty_like(tensor) for _ in range(state.num_processes)]
-            torch.distributed.all_gather(output_tensors, tensor)
+            output_tensors = [torch.empty_like(tensor) for _ in range(group_size)]
+            torch.distributed.all_gather(output_tensors, tensor, group=group)
             return torch.cat(output_tensors, dim=0)
 
     return recursively_apply(_gpu_gather_one, tensor, error_on_other_type=True)
@@ -412,21 +419,25 @@ def chained_operation(function):
 
 
 @verify_operation
-def gather(tensor):
+def gather(tensor, group=None):
     """
     Recursively gather tensor in a nested list/tuple/dictionary of tensors from all devices.
 
     Args:
         tensor (nested list/tuple/dictionary of `torch.Tensor`):
             The data to gather.
+        group (`torch.distributed.ProcessGroup`, *optional*):
+            Process group to gather across. Defaults to the world group.
 
     Returns:
         The same data structure as `tensor` with all tensors sent to the proper device.
     """
     if PartialState().distributed_type == DistributedType.XLA:
+        if group is not None:
+            raise NotImplementedError("Gathering over a process group is not supported on TPU.")
         return _tpu_gather(tensor)
     elif PartialState().distributed_type in TORCH_DISTRIBUTED_OPERATION_TYPES:
-        return _gpu_gather(tensor)
+        return _gpu_gather(tensor, group=group)
     else:
         return tensor
 
@@ -485,20 +496,22 @@ def _neuron_gather_object(object: Any):
     return result
 
 
-def _gpu_gather_object(object: Any):
-    output_objects = [None for _ in range(PartialState().num_processes)]
-    torch.distributed.all_gather_object(output_objects, object)
+def _gpu_gather_object(object: Any, group=None):
+    output_objects = [None for _ in range(_get_gather_group_size(group))]
+    torch.distributed.all_gather_object(output_objects, object, group=group)
     # all_gather_object returns a list of lists, so we need to flatten it
     return [x for y in output_objects for x in y]
 
 
-def gather_object(object: Any):
+def gather_object(object: Any, group=None):
     """
     Recursively gather object in a nested list/tuple/dictionary of objects from all devices.
 
     Args:
         object (nested list/tuple/dictionary of picklable object):
             The data to gather.
+        group (`torch.distributed.ProcessGroup`, *optional*):
+            Process group to gather across. Defaults to the world group.
 
     Returns:
         The same data structure as `object` with all the objects sent to every device.
@@ -507,8 +520,10 @@ def gather_object(object: Any):
         raise NotImplementedError("gather objects in TPU is not supported")
     elif PartialState().distributed_type in TORCH_DISTRIBUTED_OPERATION_TYPES:
         if PartialState().device.type == "neuron":
+            if group is not None:
+                raise NotImplementedError("Gathering objects over a process group is not supported on Neuron.")
             return _neuron_gather_object(object)
-        return _gpu_gather_object(object)
+        return _gpu_gather_object(object, group=group)
     else:
         return object
 
