@@ -25,7 +25,7 @@ import torch.nn as nn
 from parameterized import parameterized
 from safetensors.torch import save_file
 
-from accelerate import init_empty_weights
+from accelerate import init_empty_weights, load_checkpoint_and_dispatch
 from accelerate.big_modeling import cpu_offload
 from accelerate.test_utils import (
     require_huggingface_suite,
@@ -567,6 +567,26 @@ class ModelingUtilsTester(unittest.TestCase):
             load_checkpoint_in_model(new_model, fname, device_map={"": "disk"}, offload_folder=tmp_dir)
             assert new_model.linear1.weight.device == torch.device("meta")
             assert os.path.isfile(os.path.join(tmp_dir, "linear1.weight.dat"))
+
+    @parameterized.expand([({"0": "disk", "1": "disk"}, None), ({"": "disk"}, ["Sequential"])])
+    @torch.no_grad()
+    def test_disk_offload_with_omitted_tied_weight(self, device_map, preload):
+        with init_empty_weights():
+            model = nn.Sequential(nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False))
+        model[1].weight = model[0].weight
+        weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        inputs = torch.tensor([[1.0, -1.0]])
+        expected = inputs @ weight.T @ weight.T
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            checkpoint = os.path.join(tmp_dir, "model.safetensors")
+            save_file({"0.weight": weight}, checkpoint, metadata={"format": "pt"})
+            model = load_checkpoint_and_dispatch(
+                model, checkpoint, device_map=device_map, offload_folder=tmp_dir, preload_module_classes=preload
+            )
+            for _ in range(2):
+                torch.testing.assert_close(model(inputs), expected)
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "1.weight.dat")))
 
     @require_non_hpu  # hpu does not support device indexing "hpu:1"
     @require_multi_device

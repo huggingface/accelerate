@@ -897,7 +897,7 @@ def load_offloaded_weights(model, index, offload_folder):
             fp16_statistics = load_offloaded_weight(
                 os.path.join(offload_folder, f"{weight_name}.dat"), index[weight_name]
             )
-        tensor_file = os.path.join(offload_folder, f"{param_name}.dat")
+        tensor_file = os.path.join(offload_folder, f"{metadata.get('weight_name', param_name)}.dat")
         weight = load_offloaded_weight(tensor_file, metadata)
         set_module_tensor_to_device(model, param_name, "cpu", value=weight, fp16_statistics=fp16_statistics)
 
@@ -2033,6 +2033,18 @@ def load_checkpoint_in_model(
             f"Some weights of the model checkpoint at {checkpoint} were not used when"
             f" initializing {model.__class__.__name__}: {unexpected_keys}. This may or may not be an issue - make sure that the checkpoint does not have unnecessary parameters, or that the model definition correctly corresponds to the checkpoint."
         )
+
+    # Checkpoints can omit tied weights, but disk hooks load each parameter by name.
+    if offload_index:
+        for group in tied_params:
+            source = next((name for name in group if name in offload_index), None)
+            if source is None:
+                continue
+            for name in group:
+                if name not in offload_index and _get_param_device(name, device_map) == "disk":
+                    offload_index[name] = {**offload_index[source], "weight_name": source}
+                    # Preloading a parent module deduplicates shared Parameter objects.
+                    set_module_tensor_to_device(model, name, "meta", dtype=model.get_parameter(source).dtype)
 
     save_offload_index(offload_index, offload_folder)
 

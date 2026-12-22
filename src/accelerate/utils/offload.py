@@ -190,7 +190,7 @@ class OffloadedWeightsLoader(Mapping):
                 tensor = tensor.to(device)
             return tensor
 
-        weight_file = os.path.join(self.save_folder, f"{key}.dat")
+        weight_file = os.path.join(self.save_folder, f"{weight_info.get('weight_name', key)}.dat")
         return load_offloaded_weight(weight_file, weight_info)
 
     def __iter__(self):
