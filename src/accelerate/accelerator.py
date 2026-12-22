@@ -2413,10 +2413,7 @@ class Accelerator:
                             )
 
             engine, optimizer, _, lr_scheduler = ds_initialize(**kwargs)
-            if deepspeed_plugin.hf_ds_config.is_zero3() and not deepspeed_plugin.zero3_init_flag:
-                # The engine partitions the model, so let Transformers detect ZeRO-3 again (e.g. for `generate`)
-                deepspeed_plugin.zero3_init_flag = True
-                deepspeed_plugin.set_deepspeed_weakref()
+            deepspeed_plugin._mark_zero3_engine_initialized()
 
             if compare_versions("deepspeed", ">=", "0.14.4") and self.state.dynamo_plugin.backend != DynamoBackend.NO:
                 compile_kwargs = self.state.dynamo_plugin.to_kwargs()

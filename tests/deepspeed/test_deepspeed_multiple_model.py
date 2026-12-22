@@ -270,6 +270,12 @@ class DeepSpeedConfigIntegration(AccelerateTestCase):
             assert not is_deepspeed_zero3_enabled()
             accelerator.prepare(self.model_init())
             assert is_deepspeed_zero3_enabled()
+            with plugin.zero3_init_context_manager(enable=False):
+                assert not is_deepspeed_zero3_enabled()
+                accelerator.prepare(self.model_init())
+                assert not is_deepspeed_zero3_enabled()
+            assert not plugin.is_zero3_init_enabled()
+            assert is_deepspeed_zero3_enabled()
 
     @run_first
     @require_huggingface_suite

@@ -1241,6 +1241,8 @@ class DeepSpeedPlugin:
         # NOTE: Set to False by default, will be set to `True` automatically if it's the first plugin passed
         # to the `Accelerator`'s `deepspeed_plugin` param, *or* `AcceleratorState().enable_deepspeed_plugin(plugin_key)` is manually called
         self._set_selected(False)
+        self._zero3_engine_initialized = False
+        self._zero3_init_contexts = 0
 
     def fill_match(self, ds_key_long, mismatches=None, must_match=True, **kwargs):
         mismatches = [] if mismatches is None else mismatches
@@ -1353,7 +1355,7 @@ class DeepSpeedPlugin:
             ds_config["train_micro_batch_size_per_gpu"] = 1
         if ds_config.get("train_batch_size", None) == "auto":
             del ds_config["train_batch_size"]
-        if self.hf_ds_config.is_zero3() and not self.zero3_init_flag:
+        if self.hf_ds_config.is_zero3() and not self._zero3_visible():
             del ds_config["zero_optimization"]
 
         if compare_versions("transformers", "<", "4.46"):
@@ -1370,22 +1372,37 @@ class DeepSpeedPlugin:
         unset_hf_deepspeed_config()
         self.dschf = HfDeepSpeedConfig(ds_config)  # keep this object alive # noqa
 
+    def _zero3_visible(self) -> bool:
+        # Transformers uses one ZeRO-3 check both to partition new models and to run partitioned ones (e.g.
+        # `generate`), so it stays on once a ZeRO-3 engine exists, except inside `zero3_init_context_manager`.
+        return self.zero3_init_flag or (self._zero3_engine_initialized and not self._zero3_init_contexts)
+
+    def _mark_zero3_engine_initialized(self) -> None:
+        if not self.hf_ds_config.is_zero3():
+            return
+        visible = self._zero3_visible()
+        self._zero3_engine_initialized = True
+        if self._zero3_visible() != visible:
+            self.set_deepspeed_weakref()
+
     def is_zero3_init_enabled(self):
         return self.zero3_init_flag
 
     @contextmanager
     def zero3_init_context_manager(self, enable: bool = False) -> Iterator[None]:
-        old = self.zero3_init_flag
-        if old == enable:
-            yield
-        else:
-            self.zero3_init_flag = enable
+        old, visible = self.zero3_init_flag, self._zero3_visible()
+        self.zero3_init_flag = enable
+        self._zero3_init_contexts += 1
+        if self._zero3_visible() != visible:
             self.dschf = None
             self.set_deepspeed_weakref()
-            try:
-                yield
-            finally:
-                self.zero3_init_flag = old
+        try:
+            yield
+        finally:
+            visible = self._zero3_visible()
+            self.zero3_init_flag = old
+            self._zero3_init_contexts -= 1
+            if self._zero3_visible() != visible:
                 self.dschf = None
                 self.set_deepspeed_weakref()
 
