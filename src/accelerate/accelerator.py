@@ -3013,7 +3013,61 @@ class Accelerator:
         """
         return gather(tensor)
 
-    def gather_for_metrics(self, input_data, use_gather_object=False):
+    def _resolve_data_parallel_gather_group(self):
+        """
+        Resolve the process group that owns distinct evaluation samples.
+
+        Returns:
+            tuple: `(group, skip_gather)`. `skip_gather` is True when the data-parallel group has size 1, so each
+            process already holds the full set of samples.
+        """
+        mesh = self._prepare_device_mesh()
+        if mesh is None:
+            raise ValueError(
+                "`gather_for_metrics(..., scope='data_parallel')` requires a device mesh from `parallelism_config` "
+                "or an equivalent mesh. Use `scope='world'` for the default global gather."
+            )
+        if self.distributed_type == DistributedType.XLA:
+            raise NotImplementedError("Data-parallel metric gathering is not supported on TPU.")
+
+        dim_names = tuple(getattr(mesh, "mesh_dim_names", None) or ())
+
+        def _group_from_mesh(submesh):
+            if submesh.size() == 1:
+                return None, True
+            return submesh.get_group(), False
+
+        if "dp" in dim_names:
+            return _group_from_mesh(mesh["dp"])
+
+        dp_dims = tuple(name for name in ("dp_replicate", "dp_shard", "fsdp") if name in dim_names)
+        if len(dp_dims) == 1:
+            return _group_from_mesh(mesh[dp_dims[0]])
+        if len(dp_dims) > 1:
+            try:
+                combined = mesh[dp_dims]
+            except Exception as e:
+                raise ValueError(
+                    "Could not resolve a data-parallel group from device mesh dimensions "
+                    f"{dim_names}. Ensure the mesh exposes a flattened `dp` dimension."
+                ) from e
+            if getattr(combined, "ndim", 1) != 1:
+                raise ValueError(
+                    "Could not resolve a flattened data-parallel group from device mesh dimensions "
+                    f"{dim_names}. Ensure the mesh exposes a flattened `dp` dimension."
+                )
+            return _group_from_mesh(combined)
+
+        # Tensor, context, or sequence parallel ranks receive the same samples, so there is nothing to gather.
+        if any(name in dim_names for name in ("tp", "cp", "sp")):
+            return None, True
+
+        raise ValueError(
+            "`gather_for_metrics(..., scope='data_parallel')` could not find a data-parallel dimension in the "
+            f"device mesh {dim_names}."
+        )
+
+    def gather_for_metrics(self, input_data, use_gather_object=False, scope="world"):
         """
         Gathers `input_data` and potentially drops duplicates in the last batch if on a distributed system. Should be
         used for gathering the inputs and targets for metric calculation.
@@ -3026,6 +3080,11 @@ class Accelerator:
                 not contain tensors). This flag can be useful for gathering tensors with different sizes that we don't
                 want to pad and concatenate along the first dimension. Using it with GPU tensors is not well supported
                 and inefficient as it incurs GPU -> CPU transfer since tensors would be pickled.
+            scope (`str`, *optional*, defaults to `"world"`):
+                Which processes to gather from. `"world"` keeps the historical behavior of gathering across every
+                process. `"data_parallel"` gathers only across data-parallel ranks from the device mesh, which avoids
+                duplicating samples that tensor, context, or sequence parallel ranks share. Metric inputs must already
+                be complete and replicated within those model-parallel groups.
 
         Example:
 
@@ -3043,6 +3102,8 @@ class Accelerator:
         9
         ```
         """
+        if scope not in ("world", "data_parallel"):
+            raise ValueError(f"`scope` must be 'world' or 'data_parallel', got {scope!r}.")
 
         try:
             recursively_apply(lambda x: x, input_data, error_on_other_type=True)
@@ -3052,10 +3113,17 @@ class Accelerator:
 
         use_gather_object = use_gather_object or not all_tensors
 
-        if use_gather_object:
-            data = gather_object(input_data)
+        group = None
+        skip_gather = False
+        if scope == "data_parallel":
+            group, skip_gather = self._resolve_data_parallel_gather_group()
+
+        if skip_gather:
+            data = input_data
+        elif use_gather_object:
+            data = gather_object(input_data, group=group)
         else:
-            data = self.gather(input_data)
+            data = gather(input_data, group=group)
 
         try:
             if self.gradient_state.end_of_dataloader:
