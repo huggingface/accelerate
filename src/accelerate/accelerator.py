@@ -3834,6 +3834,20 @@ class Accelerator:
             for index, obj in enumerate(self._custom_objects):
                 load_custom_state(obj, input_dir, index)
 
+        if self.project_configuration.automatic_checkpoint_naming:
+            checkpoints_dir = os.path.join(self.project_dir, "checkpoints")
+            if os.path.isdir(checkpoints_dir):
+                checkpoint_iterations = [
+                    int(match.group(1))
+                    for entry in os.listdir(checkpoints_dir)
+                    if os.path.isdir(os.path.join(checkpoints_dir, entry))
+                    and (match := re.fullmatch(r"checkpoint_(\d+)", entry)) is not None
+                ]
+                if checkpoint_iterations:
+                    self.project_configuration.iteration = max(
+                        self.project_configuration.iteration, max(checkpoint_iterations) + 1
+                    )
+
     def free_memory(self, *objects):
         """
         Will release all references to the internal objects stored and call the garbage collector. You should call this
