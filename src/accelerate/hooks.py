@@ -303,6 +303,7 @@ class AlignDevicesHook(ModelHook):
             self.original_devices = {
                 name: param.device for name, param in named_module_tensors(module, recurse=self.place_submodules)
             }
+            self._offloaded_names = set()
             if self.weights_map is None:
                 self.weights_map = {
                     name: param.to("cpu")
@@ -324,6 +325,7 @@ class AlignDevicesHook(ModelHook):
                     self.tied_params_names.add(name)
 
                 set_module_tensor_to_device(module, name, "meta")
+                self._offloaded_names.add(name)
 
             if not self.offload_buffers and self.execution_device is not None:
                 for name, _ in module.named_buffers(recurse=self.place_submodules):
@@ -431,7 +433,8 @@ class AlignDevicesHook(ModelHook):
         if self.offload:
             for name, device in self.original_devices.items():
                 if device != torch.device("meta"):
-                    value = self.weights_map.get(name, None)
+                    # Buffers kept on the execution device may have been updated since the hook was attached.
+                    value = self.weights_map.get(name, None) if name in self._offloaded_names else None
                     fp16_statistics = self._maybe_get_fp16_statistics(name, value)
                     set_module_tensor_to_device(module, name, device, value=value, fp16_statistics=fp16_statistics)
         return module
