@@ -402,6 +402,68 @@ class CheckpointTest(AccelerateTestCase):
     @run_first
     @require_non_cpu
     @require_non_torch_xla
+    def test_load_state_updates_iteration_counter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model = DummyModel()
+            project_config = ProjectConfiguration(project_dir=tmpdir, automatic_checkpoint_naming=True)
+            accelerator = Accelerator(project_config=project_config)
+            model = accelerator.prepare(model)
+            accelerator.save_state()
+            accelerator.save_state()
+            assert accelerator.project_configuration.iteration == 2
+
+            restarted_config = ProjectConfiguration(project_dir=tmpdir, automatic_checkpoint_naming=True)
+            restarted = Accelerator(project_config=restarted_config)
+            restarted.prepare(DummyModel())
+            restarted.load_state()
+            assert restarted.project_configuration.iteration == 2
+
+            restarted.save_state()
+            assert restarted.project_configuration.iteration == 3
+            assert os.path.isdir(os.path.join(tmpdir, "checkpoints", "checkpoint_2"))
+
+    def test_load_state_updates_iteration_with_total_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project_config = ProjectConfiguration(
+                project_dir=tmpdir, automatic_checkpoint_naming=True, total_limit=2
+            )
+            accelerator = Accelerator(project_config=project_config)
+            accelerator.prepare(DummyModel())
+            for _ in range(4):
+                accelerator.save_state()
+            assert sorted(os.listdir(os.path.join(tmpdir, "checkpoints"))) == ["checkpoint_2", "checkpoint_3"]
+
+            restarted = Accelerator(
+                project_config=ProjectConfiguration(
+                    project_dir=tmpdir, automatic_checkpoint_naming=True, total_limit=2
+                )
+            )
+            restarted.prepare(DummyModel())
+            restarted.load_state()
+            assert restarted.project_configuration.iteration == 4
+
+            restarted.save_state()
+            restarted.save_state()
+            assert sorted(os.listdir(os.path.join(tmpdir, "checkpoints"))) == ["checkpoint_4", "checkpoint_5"]
+
+    def test_load_state_explicit_older_checkpoint_uses_highest_iteration(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project_config = ProjectConfiguration(project_dir=tmpdir, automatic_checkpoint_naming=True)
+            accelerator = Accelerator(project_config=project_config)
+            accelerator.prepare(DummyModel())
+            for _ in range(3):
+                accelerator.save_state()
+
+            restarted = Accelerator(
+                project_config=ProjectConfiguration(project_dir=tmpdir, automatic_checkpoint_naming=True)
+            )
+            restarted.prepare(DummyModel())
+            restarted.load_state(os.path.join(tmpdir, "checkpoints", "checkpoint_1"))
+            assert restarted.project_configuration.iteration == 3
+
+            restarted.save_state()
+            assert os.path.isdir(os.path.join(tmpdir, "checkpoints", "checkpoint_3"))
+
     def test_map_location(self):
         cmd = DEFAULT_LAUNCH_COMMAND + [inspect.getfile(self.__class__)]
 
