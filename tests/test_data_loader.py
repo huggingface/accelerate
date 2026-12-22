@@ -708,6 +708,16 @@ class DataLoaderTester(AccelerateTestCase):
             assert new_dataloader._drop_last is True
             assert new_dataloader._non_blocking is True
 
+    def test_skip_first_batches_updates_length_for_iterable_dataset(self):
+        # Iterable datasets skip through `skip_batches` rather than `SkipBatchSampler`,
+        # so `__len__` must drop the skipped batches the same way iteration does.
+        dataset = SimpleIterableDataset(num_samples=16)
+        for dataloader_cls in (DataLoaderShard, DataLoaderDispatcher):
+            dataloader = dataloader_cls(dataset, batch_size=4)
+            resumed = skip_first_batches(dataloader, num_batches=2)
+            assert len(list(resumed)) == 2
+            assert len(resumed) == 2
+
     @require_datasets
     def test_iterable_dataset_native_sharding_when_n_shards_equals_num_processes(self):
         """When n_shards == num_processes, native HF dataset sharding should be used."""

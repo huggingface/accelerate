@@ -599,6 +599,9 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
         self.iteration += 1
         self.end()
 
+    def __len__(self):
+        return super().__len__() - self.skip_batches
+
     def __reduce__(self):
         """
         Define the `__reduce__` method to ensure a `DataLoaderShard` can be pickled and unpickled. This needs to be
@@ -944,11 +947,12 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
     def __len__(self):
         whole_length = len(self.base_dataloader)
         if self.split_batches:
-            return whole_length
+            length = whole_length
         elif self._drop_last:
-            return whole_length // self.state.num_processes
+            length = whole_length // self.state.num_processes
         else:
-            return math.ceil(whole_length / self.state.num_processes)
+            length = math.ceil(whole_length / self.state.num_processes)
+        return length - self.skip_batches
 
     def __reduce__(self):
         """
