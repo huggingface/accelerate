@@ -91,7 +91,7 @@ of steps to perform before each call to `step()` and how to automatically adjust
 ```
 
 Alternatively, you can pass in a `gradient_accumulation_plugin` parameter to the [`Accelerator`] object's `__init__`, which will allow you to further customize the gradient accumulation behavior. 
-Read more about that in the [GradientAccumulationPlugin](../package_reference/accelerator#accelerate.utils.GradientAccumulationPlugin) docs.
+Read more about that in the [GradientAccumulationPlugin](../package_reference/utilities#accelerate.utils.GradientAccumulationPlugin) docs.
 
 From here you can use the [`~Accelerator.accumulate`] context manager from inside your training loop to automatically perform the gradient accumulation for you!
 You just wrap it around the entire training part of our code: 
