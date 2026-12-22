@@ -28,7 +28,7 @@ which can total to adding just one new line of code!
 This example will use a very simplistic PyTorch training loop that performs gradient accumulation every two batches:
 
 ```python
-device = "cuda"
+device = torch.accelerator.current_accelerator()
 model.to(device)
 
 gradient_accumulation_steps = 2

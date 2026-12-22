@@ -24,8 +24,8 @@ The script will automatically download the model configurations, create models, 
 
 ## Requirements
 
-- Suitable GPU memory for the models being tested.
-- PyTorch with CUDA support.
+- Suitable accelerator memory for the models being tested.
+- PyTorch with accelerator support (e.g. CUDA, XPU).
 - Transformers library.
 - Accelerate library.
 
