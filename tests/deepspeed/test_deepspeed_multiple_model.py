@@ -263,6 +263,14 @@ class DeepSpeedConfigIntegration(AccelerateTestCase):
 
             assert accelerator.deepspeed_engine_wrapped.engine is model1
 
+    def test_prepare_enables_zero3_detection_when_init_disabled(self):
+        with patch_environment(**self.dist_env):
+            plugin = DeepSpeedPlugin(hf_ds_config=self.config_zero3_inference, zero3_init_flag=False)
+            accelerator = Accelerator(deepspeed_plugin=plugin)
+            assert not is_deepspeed_zero3_enabled()
+            accelerator.prepare(self.model_init())
+            assert is_deepspeed_zero3_enabled()
+
     @run_first
     @require_huggingface_suite
     @require_multi_device
