@@ -649,6 +649,17 @@ class DataLoaderTester(AccelerateTestCase):
         for idx, _ in enumerate(dataloader):
             assert dataloader.end_of_dataloader == (idx == 3)
 
+    @parameterized.expand([(DataLoaderShard,), (DataLoaderDispatcher,)])
+    def test_epoch_after_early_break(self, loader_cls):
+        dataset = SimpleIterableDataset(num_samples=4)
+        loader = loader_cls(dataset, batch_size=1)
+        for epoch in range(2):
+            dataset.set_epoch(epoch)
+            for _ in loader:
+                assert dataset.epoch == epoch
+                break
+        assert not loader.gradient_state.in_dataloader
+
     def test_set_epoch_in_batch_sampler(self):
         # Ensure that set_epoch gets propagated to custom batch samplers that accept it
         dataset = list(range(16))
