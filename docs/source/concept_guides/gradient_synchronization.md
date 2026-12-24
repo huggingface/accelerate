@@ -101,7 +101,7 @@ In Accelerate to make this an API that can be called no matter the training devi
       # Trigger gradient synchronization on the last batch
       if index != (len(dataloader)-1):
 -         with ddp_model.no_sync():
-+         with accelerator.no_sync(model):
++         with accelerator.no_sync(ddp_model):
               # Gradients only accumulate
               outputs = ddp_model(inputs)
               loss = loss_func(outputs, targets)
@@ -119,11 +119,10 @@ As you may expect, the [`~Accelerator.accumulate`] function wraps around this co
 gradient accumulation API:
 
 ```python
-ddp_model, dataloader, optimizer = accelerator.prepare(model, dataloader, optimizer)
+model, dataloader, optimizer = accelerator.prepare(model, dataloader, optimizer)
 
 for batch in dataloader:
     with accelerator.accumulate(model):
-        optimizer.zero_grad()
         inputs, targets = batch
         outputs = model(inputs)
         loss = loss_function(outputs, targets)
@@ -131,6 +130,8 @@ for batch in dataloader:
         optimizer.step()
         optimizer.zero_grad()
 ```
+
+Clear gradients after the optimizer step. Clearing them at the start of the synchronization batch would discard the gradients accumulated on earlier batches.
 
 As a result, you should either use *`accelerator.accumulate` or `accelerator.no_sync`* when it comes to API choice. 
 
