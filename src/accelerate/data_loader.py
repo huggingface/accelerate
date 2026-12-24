@@ -404,6 +404,20 @@ class DataLoaderStateMixin:
         "Cleans up the gradient state after exiting the dataloader"
         self.gradient_state._remove_dataloader(self)
 
+    def _iter_with_state(self, batches):
+        self.begin()
+        try:
+            self.set_epoch(self.iteration)
+            yield from batches
+        except GeneratorExit:
+            # The caller closed the iterator before exhausting the epoch.
+            self.iteration += 1
+            raise
+        finally:
+            # A suspended iterator can outlive a reset of the shared gradient state.
+            if self.gradient_state.initialized:
+                self.end()
+
 
 class DataLoaderAdapter:
     """
@@ -567,15 +581,14 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
     def __iter__(self):
         if self.rng_types is not None:
             synchronize_rng_states(self.rng_types, self.synchronized_generator)
-        self.begin()
+        yield from self._iter_with_state(self._iter_batches())
 
-        self.set_epoch(self.iteration)
+    def _iter_batches(self):
         dataloader_iter = self.base_dataloader.__iter__()
         # We iterate one batch ahead to check when we are at the end
         try:
             current_batch = next(dataloader_iter)
         except StopIteration:
-            self.end()
             return
 
         batch_index = 0
@@ -598,7 +611,6 @@ class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
                 break
 
         self.iteration += 1
-        self.end()
 
     def __reduce__(self):
         """
@@ -862,8 +874,9 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
         return batch, batch_info
 
     def __iter__(self):
-        self.begin()
-        self.set_epoch(self.iteration)
+        yield from self._iter_with_state(self._iter_batches())
+
+    def _iter_batches(self):
         # NOTE PyTorch DataLoader adds forward compatibilities for DataPipes, which broadcasts
         # shared seed to all dist processes. Thus, we need to create iterator for all dist processes.
         # But, we only iterate through the DataLoader on process 0.
@@ -931,7 +944,6 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
                 yield batch
             batch_index += 1
         self.iteration += 1
-        self.end()
 
     def set_epoch(self, epoch: int):
         # In case it is manually passed in, the user can set it to what they like
