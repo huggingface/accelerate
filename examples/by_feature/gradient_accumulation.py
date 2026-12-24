@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import math
 import os
 
 import evaluate
@@ -150,11 +151,14 @@ def training_function(config, args):
     # Instantiate optimizer
     optimizer = AdamW(params=model.parameters(), lr=lr)
 
-    # Instantiate scheduler
+    # The prepared scheduler advances only on optimizer updates, once per process
+    # unless batches are split. Each epoch also flushes its last partial update.
+    steps_per_update = 1 if accelerator.split_batches else accelerator.num_processes
+    updates_per_epoch = math.ceil(len(train_dataloader) / (gradient_accumulation_steps * steps_per_update))
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer=optimizer,
-        num_warmup_steps=100,
-        num_training_steps=(len(train_dataloader) * num_epochs),
+        num_warmup_steps=math.ceil(100 / gradient_accumulation_steps),
+        num_training_steps=updates_per_epoch * num_epochs * steps_per_update,
     )
 
     # Prepare everything
