@@ -3453,21 +3453,17 @@ class Accelerator:
         )
 
         # Clean the folder from a previous save
+        weights_stem, weights_ext = os.path.splitext(weights_name)
+        # Match the whole name, e.g. pytorch_model-00001-of-00005.bin, so that shards of other models are kept
+        shard_name = re.compile(rf"{re.escape(weights_stem)}-\d{{5}}-of-\d{{5}}{re.escape(weights_ext)}")
         for filename in os.listdir(save_directory):
             full_filename = os.path.join(save_directory, filename)
             # If we have a shard file that is not going to be replaced, we delete it, but only from the main process
             # in distributed settings to avoid race conditions.
-            weights_no_suffix = weights_name.replace(".bin", "")
-
-            # make sure that file to be deleted matches format of sharded file, e.g. pytorch_model-00001-of-00005
-            filename_no_suffix = filename.replace(".bin", "")
-            reg = re.compile(r"(.*?)-\d{5}-of-\d{5}")
-
             if (
-                filename.startswith(weights_no_suffix)
+                shard_name.fullmatch(filename)
                 and os.path.isfile(full_filename)
                 and filename not in state_dict_split.filename_to_tensors.keys()
-                and reg.fullmatch(filename_no_suffix) is not None
                 and PartialState().is_main_process
             ):
                 os.remove(full_filename)

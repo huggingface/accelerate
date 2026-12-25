@@ -326,6 +326,16 @@ class AcceleratorTester(AccelerateTestCase):
             load_checkpoint_in_model(model, tmpdirname)
             output = model(inputs)
 
+            # Re-saving with fewer shards must remove the shards of the previous save, and nothing else
+            stem, ext = ("model", "safetensors") if use_safetensors else ("pytorch_model", "bin")
+            other_shards = {f"{stem}_ema-00001-of-00002.{ext}", f"{stem}-draft-00001-of-00002.{ext}"}
+            for name in other_shards:
+                open(os.path.join(tmpdirname, name), "w").close()
+            accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors, max_shard_size=150)
+            files = set(os.listdir(tmpdirname))
+            assert not [f for f in files if "-of-00003" in f]
+            assert other_shards <= files
+
         assert torch.allclose(expected, output, atol=1e-5)
 
     @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
