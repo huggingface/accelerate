@@ -75,6 +75,71 @@ if is_bf16_available():
 
 
 @require_peft
+class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
+    def test_prepare_retie_with_lora_embeddings(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from peft import LoraConfig, get_peft_model
+
+        try:
+            from transformers import Qwen3Config, Qwen3ForCausalLM
+        except ImportError:
+            self.skipTest("Qwen3 requires a recent Transformers version")
+
+        from accelerate.utils.fsdp_utils import fsdp2_prepare_model
+
+        config = Qwen3Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            tie_word_embeddings=True,
+        )
+        model = get_peft_model(
+            Qwen3ForCausalLM(config),
+            LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "lm_head"]),
+        )
+        plugin = SimpleNamespace(
+            set_auto_wrap_policy=lambda model: None,
+            reshard_after_forward=True,
+            cpu_offload=None,
+            mixed_precision_policy=None,
+            cpu_ram_efficient_loading=True,
+            ignored_modules=None,
+        )
+        accelerator = SimpleNamespace(
+            state=SimpleNamespace(fsdp_plugin=plugin),
+            device=torch.device("cpu"),
+            is_main_process=True,
+            mixed_precision="no",
+            torch_device_mesh=None,
+        )
+        captured = {}
+
+        def distribute(accelerator, model, state, **kwargs):
+            # The first retie must happen before sharding and state distribution.
+            self.assertIs(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
+            captured.update({n: p for n, p in model.named_parameters() if "lora_" in n})
+            output = model.get_output_embeddings().base_layer
+            output.weight = torch.nn.Parameter(torch.empty_like(output.weight))
+
+        with (
+            patch("torch.distributed.fsdp.fully_shard"),
+            patch("accelerate.utils.fsdp_utils.fsdp2_prepare_auto_wrap_policy", return_value=None),
+            patch("accelerate.utils.fsdp_utils.fsdp2_load_full_state_dict", side_effect=distribute),
+        ):
+            fsdp2_prepare_model(accelerator, model)
+
+        self.assertIs(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
+        self.assertTrue(captured)
+        for name, param in captured.items():
+            self.assertIs(dict(model.named_parameters())[name], param)
+
+
+@require_peft
 class FSDP2PeftStateDictTest(AccelerateTestCase):
     """
     The FSDP2 adapter-only path must go *through* `sd_options`, not around it.

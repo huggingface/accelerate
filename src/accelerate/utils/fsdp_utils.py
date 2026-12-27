@@ -737,6 +737,32 @@ def _find_final_norm(model: torch.nn.Module) -> torch.nn.Module | None:
     return final_norm
 
 
+def _fsdp2_retie_weights(model):
+    """Tie model weights through PEFT tuner layers without replacing the adapters."""
+    if not hasattr(model, "tie_weights"):
+        return
+    if not is_peft_model(model):
+        model.tie_weights()
+        return
+
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    # Transformers assigns directly to the target module's weight. PEFT tuner
+    # layers expose that weight as a property, so temporarily expose their base
+    # layers to tie_weights and restore the original wrappers even on failure.
+    wrappers = []
+    for parent in list(model.modules()):
+        for name, child in list(parent._modules.items()):
+            if isinstance(child, BaseTunerLayer):
+                wrappers.append((parent, name, child))
+                parent._modules[name] = child.get_base_layer()
+    try:
+        model.tie_weights()
+    finally:
+        for parent, name, child in reversed(wrappers):
+            parent._modules[name] = child
+
+
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
@@ -826,8 +852,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         ignored_modules_device = None
         # We need to re-tie the weights, not exactly sure why, but if we don't do this, reference to `lm_head/embed_tokens` stay hanging -> more VRAM usage
         # We assume `transformers` models have a `tie_weights` method if they support it
-        if hasattr(model, "tie_weights"):
-            model.tie_weights()
+        _fsdp2_retie_weights(model)
 
     # Collect after moving to meta and tying weights, which can replace the parameter objects.
     # `ignored_params` is only supported in torch >= 2.7.0.
@@ -931,8 +956,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         # Needs to be called both here and above
         # removing this call makes the have slightly different loss
         # removing the call above leads to extra memory usage as explained in the comment above
-        if hasattr(model, "tie_weights"):
-            model.tie_weights()
+        _fsdp2_retie_weights(model)
 
     return model
 
