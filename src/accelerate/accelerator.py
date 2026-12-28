@@ -3013,14 +3013,8 @@ class Accelerator:
         """
         return gather(tensor)
 
-    def _resolve_data_parallel_gather_group(self):
+    def _resolve_data_parallel_gather_group(self, mesh):
         """Return the group owning distinct samples, or `None` when there is no data parallelism."""
-        mesh = self._prepare_device_mesh()
-        if mesh is None:
-            raise ValueError(
-                "`gather_for_metrics(..., scope='data_parallel')` requires a device mesh from `parallelism_config` "
-                "or an equivalent mesh. Use `scope='world'` for the default global gather."
-            )
         if self.distributed_type == DistributedType.XLA:
             raise NotImplementedError("Data-parallel metric gathering is not supported on TPU.")
 
@@ -3041,16 +3035,19 @@ class Accelerator:
             return None
         else:
             raise ValueError(
-                "`gather_for_metrics(..., scope='data_parallel')` could not find a data-parallel dimension in the "
-                f"device mesh {dim_names}."
+                f"`gather_for_metrics()` could not find a data-parallel dimension in the device mesh {dim_names}."
             )
 
         return group
 
-    def gather_for_metrics(self, input_data, use_gather_object=False, scope="world"):
+    def gather_for_metrics(self, input_data, use_gather_object=False):
         """
         Gathers `input_data` and potentially drops duplicates in the last batch if on a distributed system. Should be
         used for gathering the inputs and targets for metric calculation.
+
+        When a device mesh is configured, gathers only across its data-parallel ranks to avoid duplicating samples
+        shared by tensor, context, or sequence parallel ranks. Inputs must already be complete and replicated within
+        those model-parallel groups. Without a device mesh, gathers across all processes.
 
         Args:
             input_data (`torch.Tensor`, `object`, a nested tuple/list/dictionary of `torch.Tensor`, or a nested tuple/list/dictionary of `object`):
@@ -3060,11 +3057,6 @@ class Accelerator:
                 not contain tensors). This flag can be useful for gathering tensors with different sizes that we don't
                 want to pad and concatenate along the first dimension. Using it with GPU tensors is not well supported
                 and inefficient as it incurs GPU -> CPU transfer since tensors would be pickled.
-            scope (`str`, *optional*, defaults to `"world"`):
-                Which processes to gather from. `"world"` keeps the historical behavior of gathering across every
-                process. `"data_parallel"` gathers only across data-parallel ranks from the device mesh, which avoids
-                duplicating samples that tensor, context, or sequence parallel ranks share. Metric inputs must already
-                be complete and replicated within those model-parallel groups.
 
         Example:
 
@@ -3082,9 +3074,6 @@ class Accelerator:
         9
         ```
         """
-        if scope not in ("world", "data_parallel"):
-            raise ValueError(f"`scope` must be 'world' or 'data_parallel', got {scope!r}.")
-
         try:
             recursively_apply(lambda x: x, input_data, error_on_other_type=True)
             all_tensors = True
@@ -3093,8 +3082,9 @@ class Accelerator:
 
         use_gather_object = use_gather_object or not all_tensors
 
-        if scope == "data_parallel":
-            group = self._resolve_data_parallel_gather_group()
+        mesh = self._prepare_device_mesh()
+        if mesh is not None:
+            group = self._resolve_data_parallel_gather_group(mesh)
             if group is None or group.size() == 1:
                 data = input_data
             elif use_gather_object:
