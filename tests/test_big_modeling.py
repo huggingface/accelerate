@@ -265,9 +265,11 @@ class BigModelingTester(unittest.TestCase):
             disk_offload(model, tmp_dir, execution_device=device)
             output = model(x)
             torch.testing.assert_close(expected, output.cpu(), atol=ATOL, rtol=RTOL)
+            batches_tracked = model.batchnorm.num_batches_tracked.item()
 
             # Clean up for next test.
             remove_hook_from_submodules(model)
+            assert model.batchnorm.num_batches_tracked.item() == batches_tracked
 
         with TemporaryDirectory() as tmp_dir:
             disk_offload(model, tmp_dir, execution_device=device, offload_buffers=True)

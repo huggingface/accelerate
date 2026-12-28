@@ -282,6 +282,20 @@ class HooksModelTester(unittest.TestCase):
         assert model.batchnorm.weight.device == torch.device("cpu")
         assert model.linear2.weight.device == torch.device("cpu")
 
+    def test_remove_hook_preserves_non_persistent_buffer(self):
+        module = nn.Module()
+        module.register_buffer("offset", torch.tensor(3))
+        module.register_buffer("counter", torch.tensor(0), persistent=False)
+        add_hook_to_module(module, AlignDevicesHook(execution_device="cpu", offload=True, offload_buffers=True))
+        assert module.offset.is_meta
+
+        # Reassign so the original tensor in the CPU weights map stays unchanged.
+        module.counter = module.counter + 1
+        remove_hook_from_module(module)
+
+        assert module.offset.item() == 3
+        assert module.counter.item() == 1
+
     def test_attach_align_device_hook_as_cpu_offload(self):
         model = ModelForTest()
 
