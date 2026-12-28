@@ -142,7 +142,7 @@ For more complex cases (e.g. 2D tensors, don't want to concatenate tensors, dict
 > [!TIP]
 > Data at the end of a dataset may be duplicated so the batch can be equally divided among all workers. The [`~Accelerator.gather_for_metrics`] method automatically removes the duplicated data to calculate a more accurate metric.
 
-When tensor, context, or sequence parallelism is enabled, ranks in those groups receive the same evaluation samples. Pass `scope="data_parallel"` to [`~Accelerator.gather_for_metrics`] so predictions are gathered only across data-parallel ranks:
+When tensor, context, or sequence parallel ranks share evaluation samples, pass `scope="data_parallel"` to [`~Accelerator.gather_for_metrics`] to gather one copy of each sample. Each rank that shares a sample must already have its complete predictions and targets. Reconstruct any sharded outputs first.
 
 ```python
 all_predictions, all_targets = accelerator.gather_for_metrics(

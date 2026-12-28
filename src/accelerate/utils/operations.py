@@ -305,15 +305,9 @@ def _tpu_gather(tensor):
     return res
 
 
-def _get_gather_group_size(group=None):
-    if group is None:
-        return PartialState().num_processes
-    return torch.distributed.get_world_size(group)
-
-
 def _gpu_gather(tensor, group=None):
     state = PartialState()
-    group_size = _get_gather_group_size(group)
+    group_size = torch.distributed.get_world_size(group)
     # torch 2.13 renamed `all_gather_into_tensor` to `all_gather_single` and
     # deprecated the old name; prefer the new one when it exists.
     gather_op = getattr(torch.distributed, "all_gather_single", None)
@@ -366,7 +360,7 @@ class DistributedOperationException(Exception):
 
 def verify_operation(function):
     """
-    Verifies that `tensor` is the same shape across all processes. Only ran if `PartialState().debug` is `True`.
+    Verifies that `tensor` has the same shape across participating processes when `PartialState().debug` is `True`.
     """
 
     @wraps(function)
@@ -384,7 +378,7 @@ def verify_operation(function):
                 f"Please move it to the {PartialState().device.type} before calling {operation}."
             )
         shapes = get_shape(tensor)
-        output = gather_object([shapes])
+        output = gather_object([shapes], group=kwargs.get("group"))
         if output[0] is not None:
             are_same = output.count(output[0]) == len(output)
             if not are_same:
@@ -419,7 +413,7 @@ def chained_operation(function):
 
 
 @verify_operation
-def gather(tensor, group=None):
+def gather(tensor, *, group=None):
     """
     Recursively gather tensor in a nested list/tuple/dictionary of tensors from all devices.
 
@@ -497,7 +491,7 @@ def _neuron_gather_object(object: Any):
 
 
 def _gpu_gather_object(object: Any, group=None):
-    output_objects = [None for _ in range(_get_gather_group_size(group))]
+    output_objects = [None for _ in range(torch.distributed.get_world_size(group))]
     torch.distributed.all_gather_object(output_objects, object, group=group)
     # all_gather_object returns a list of lists, so we need to flatten it
     return [x for y in output_objects for x in y]

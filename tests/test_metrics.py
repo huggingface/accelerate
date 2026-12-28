@@ -13,11 +13,16 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+import pytest
+import torch
 from packaging import version
+from torch.distributed.device_mesh import init_device_mesh
+from torch.utils.data import DataLoader
 
-from accelerate import debug_launcher
+from accelerate import Accelerator, ParallelismConfig, PartialState, debug_launcher
 from accelerate.test_utils import (
     DEFAULT_LAUNCH_COMMAND,
     device_count,
@@ -29,7 +34,7 @@ from accelerate.test_utils import (
     require_single_device,
     run_first,
 )
-from accelerate.utils import patch_environment
+from accelerate.utils import gather, patch_environment
 
 
 @require_huggingface_suite
@@ -63,8 +68,47 @@ class MetricTester(unittest.TestCase):
             execute_subprocess_async(cmd)
 
 
+def _check_mesh_gather():
+    accelerator = Accelerator(cpu=True)
+    mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp_shard", "tp"))
+    accelerator.state.device_mesh = mesh
+    dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
+
+    # Check tensors, nested tensors and objects, including last-batch trimming.
+    for scope in ("world", "data_parallel"):
+        tensors, nested, objects = [], [], []
+        for batch in dataloader:
+            tensors.extend(accelerator.gather_for_metrics(batch, scope=scope).tolist())
+            output = accelerator.gather_for_metrics({"labels": batch + 10}, scope=scope)
+            nested.extend(output["labels"].tolist())
+            objects.extend(accelerator.gather_for_metrics(batch.tolist(), scope=scope))
+        expected = list(range(7)) if scope == "data_parallel" else [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4]
+        assert tensors == objects == expected
+        assert nested == [value + 10 for value in expected]
+
+    # Shapes need to match within each group, even when debug mode is enabled.
+    length = mesh.get_local_rank("tp") + 1
+    with patch.object(PartialState(), "debug", True):
+        output = gather(torch.arange(length), group=mesh.get_group("dp_shard"))
+    assert output.tolist() == list(range(length)) * 2
+
+    config = ParallelismConfig(dp_replicate_size=2, dp_shard_size=2)
+    accelerator.state.device_mesh = config.build_device_mesh("cpu")
+    ranks = accelerator.gather_for_metrics(torch.tensor([accelerator.process_index]), scope="data_parallel")
+    assert ranks.tolist() == [0, 1, 2, 3]
+
+    accelerator.state.device_mesh = init_device_mesh("cpu", (4,), mesh_dim_names=("tp",))
+    dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
+    samples = [value for batch in dataloader for value in accelerator.gather_for_metrics(batch, scope="data_parallel")]
+    assert samples == list(range(7))
+
+    with pytest.raises(ValueError, match="scope"):
+        accelerator.gather_for_metrics(torch.tensor([1]), scope="invalid")
+    accelerator.state.device_mesh = None
+    with pytest.raises(ValueError, match="requires a device mesh"):
+        accelerator.gather_for_metrics(torch.tensor([1]), scope="data_parallel")
+
+
 class MeshGatherForMetricsTester(unittest.TestCase):
     def test_gather_for_metrics_data_parallel_scope(self):
-        from accelerate.test_utils.scripts import test_gather_for_metrics_mesh
-
-        debug_launcher(test_gather_for_metrics_mesh.main, num_processes=4)
+        debug_launcher(_check_mesh_gather, num_processes=4)
