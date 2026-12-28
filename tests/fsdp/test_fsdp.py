@@ -79,6 +79,7 @@ if is_bf16_available():
 class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
     @parameterized.expand(["wrapped", "injected"])
     def test_prepare_retie_with_lora_embeddings(self, adapter_mode):
+        """Retie the base weights before sharding and after loading, keeping the LoRA adapters."""
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -107,8 +108,13 @@ class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
         else:
             # Transformers' add_adapter injects the layers without wrapping the model in PeftModel.
             inject_adapter_in_model(lora_config, model)
+        input_embeddings = model.get_input_embeddings()
+        output_embeddings = model.get_output_embeddings()
+        adapter_weights = {name: param.detach().clone() for name, param in model.named_parameters() if "lora_" in name}
+
         plugin = SimpleNamespace(
             set_auto_wrap_policy=lambda model: None,
+            auto_wrap_policy=None,
             reshard_after_forward=True,
             cpu_offload=None,
             mixed_precision_policy=None,
@@ -122,26 +128,26 @@ class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
             mixed_precision="no",
             torch_device_mesh=None,
         )
-        captured = {}
 
-        def distribute(accelerator, model, state, **kwargs):
-            # The first retie must happen before sharding and state distribution.
-            self.assertIs(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
-            captured.update({n: p for n, p in model.named_parameters() if "lora_" in n})
-            output = model.get_output_embeddings().base_layer
-            output.weight = torch.nn.Parameter(torch.empty_like(output.weight))
+        def check_weights_before_sharding(*args, **kwargs):
+            self.assertIs(input_embeddings.weight, output_embeddings.weight)
+
+        def load_weights(accelerator, model, state, **kwargs):
+            # Loading replaces the meta parameters and breaks their shared identity.
+            model.load_state_dict(state, assign=True)
+            self.assertIsNot(input_embeddings.weight, output_embeddings.weight)
 
         with (
-            patch("torch.distributed.fsdp.fully_shard"),
-            patch("accelerate.utils.fsdp_utils.fsdp2_prepare_auto_wrap_policy", return_value=None),
-            patch("accelerate.utils.fsdp_utils.fsdp2_load_full_state_dict", side_effect=distribute),
+            patch("torch.distributed.fsdp.fully_shard", side_effect=check_weights_before_sharding),
+            patch("accelerate.utils.fsdp_utils.fsdp2_load_full_state_dict", side_effect=load_weights),
         ):
             fsdp2_prepare_model(accelerator, model)
 
-        self.assertIs(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
-        self.assertTrue(captured)
-        for name, param in captured.items():
-            self.assertIs(dict(model.named_parameters())[name], param)
+        self.assertIs(model.get_input_embeddings(), input_embeddings)
+        self.assertIs(model.get_output_embeddings(), output_embeddings)
+        self.assertIs(input_embeddings.weight, output_embeddings.weight)
+        for name, expected in adapter_weights.items():
+            torch.testing.assert_close(model.get_parameter(name), expected)
 
 
 @require_peft
