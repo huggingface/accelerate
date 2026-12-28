@@ -362,38 +362,6 @@ class IterableDatasetShard(IterableDataset):
                 yield current_batch[i]
 
 
-def _unwrap_batch_sampler(dataloader):
-    batch_sampler = (
-        dataloader.sampler
-        if isinstance(getattr(dataloader, "sampler", None), BatchSampler)
-        else getattr(dataloader, "batch_sampler", None)
-    )
-    seen = set()
-    while batch_sampler is not None and id(batch_sampler) not in seen:
-        seen.add(id(batch_sampler))
-        inner = getattr(batch_sampler, "batch_sampler", None)
-        if inner is not None:
-            batch_sampler = inner
-            continue
-        break
-    return batch_sampler
-
-
-def _get_sampler_length(batch_sampler) -> Optional[int]:
-    if not isinstance(batch_sampler, BatchSampler):
-        return None
-    sampler = getattr(batch_sampler, "sampler", None)
-    if sampler is None or sampler is batch_sampler or isinstance(sampler, BatchSampler):
-        return None
-    try:
-        length = len(sampler)
-    except (TypeError, NotImplementedError):
-        return None
-    if isinstance(length, int) and not isinstance(length, bool) and length >= 0:
-        return length
-    return None
-
-
 class DataLoaderStateMixin:
     """
     Mixin class that adds a state to a `DataLoader` to keep track of the status inside the dataloader such as at the
@@ -427,13 +395,26 @@ class DataLoaderStateMixin:
         "Prepares the gradient state for the current dataloader"
         self.reset()
         with suppress(Exception):
-            batch_sampler = _unwrap_batch_sampler(self)
-            drop_last = self._drop_last or bool(getattr(batch_sampler, "drop_last", False))
+            batch_sampler = self.sampler if isinstance(self.sampler, BatchSampler) else self.batch_sampler
+            drop_last = self._drop_last
+            seen = set()
+            while batch_sampler is not None and id(batch_sampler) not in seen:
+                seen.add(id(batch_sampler))
+                drop_last = drop_last or getattr(batch_sampler, "drop_last", False)
+                if not hasattr(batch_sampler, "batch_sampler"):
+                    break
+                batch_sampler = batch_sampler.batch_sampler
             if not drop_last:
                 if hasattr(self.dataset, "total_dataset_length"):
                     length = self.dataset.total_dataset_length
                 else:
-                    length = _get_sampler_length(batch_sampler)
+                    length = None
+                    # Only an element-level sampler gives the number of examples.
+                    if isinstance(batch_sampler, BatchSampler):
+                        sampler = getattr(batch_sampler, "sampler", None)
+                        if not isinstance(sampler, BatchSampler):
+                            with suppress(TypeError, NotImplementedError, ValueError, OverflowError):
+                                length = len(sampler)
                     if length is None:
                         length = len(self.dataset)
                 self.remainder = length % self.total_batch_size

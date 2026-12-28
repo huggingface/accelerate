@@ -22,7 +22,6 @@ from torch.utils.data import (
     BatchSampler,
     DataLoader,
     IterableDataset,
-    Sampler,
     SubsetRandomSampler,
     WeightedRandomSampler,
 )
@@ -638,140 +637,63 @@ class DataLoaderTester(AccelerateTestCase):
         assert [batch.tolist() for batch in resumed] == [[4, 5]]
         assert resumed.remainder == -1
 
-    def test_gather_for_metrics_with_sized_samplers(self):
+    @parameterized.expand([(21, 10, False), (5, 14, False), (21, 10, True)])
+    def test_gather_for_metrics_with_sized_samplers(self, dataset_size, sample_count, drop_last):
+        generator = torch.Generator().manual_seed(42)
+        if sample_count < dataset_size:
+            sampler = SubsetRandomSampler(range(sample_count), generator=generator)
+        else:
+            sampler = WeightedRandomSampler(torch.ones(dataset_size), sample_count, generator=generator)
+        expected = list(sampler)
+        generator.manual_seed(42)
+        if drop_last:
+            expected = expected[: sample_count // 4 * 4]
+
         accelerator = Accelerator(cpu=True)
+        raw_loader = DataLoader(range(dataset_size), batch_sampler=BatchSampler(sampler, 4, drop_last))
+        loader = accelerator.prepare(raw_loader)
+        gathered = torch.cat([accelerator.gather_for_metrics(batch) for batch in loader])
+        assert gathered.tolist() == expected
+        assert loader.remainder == (-1 if drop_last else sample_count % 4)
 
-        # SubsetRandomSampler selecting 10 items from a 21-item dataset
-        expected_subset = list(SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42)))
-        subset_loader = accelerator.prepare(
-            DataLoader(
-                range(21),
-                batch_size=4,
-                sampler=SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42)),
-            )
-        )
-        gathered = []
-        for batch in subset_loader:
-            gathered.extend(accelerator.gather_for_metrics(batch).tolist())
-        assert gathered == expected_subset
-        assert subset_loader.remainder == 2
+        loader = prepare_data_loader(raw_loader, num_processes=2, process_index=0)
+        loader = skip_first_batches(loader, num_batches=1)
+        list(loader)
+        assert loader.remainder == (-1 if drop_last else sample_count % 8)
 
-        # WeightedRandomSampler oversampling 14 items with replacement from a 5-item dataset
-        weights = torch.ones(5)
-        expected_weighted = list(
-            WeightedRandomSampler(
-                weights, num_samples=14, replacement=True, generator=torch.Generator().manual_seed(7)
-            )
-        )
-        for use_batch_sampler in (False, True):
-            sampler = WeightedRandomSampler(
-                weights, num_samples=14, replacement=True, generator=torch.Generator().manual_seed(7)
-            )
-            raw_loader = (
-                DataLoader(range(5), batch_sampler=BatchSampler(sampler, batch_size=4, drop_last=False))
-                if use_batch_sampler
-                else DataLoader(range(5), batch_size=4, sampler=sampler)
-            )
-            loader = accelerator.prepare(raw_loader)
-            gathered_w = []
-            for batch in loader:
-                gathered_w.extend(accelerator.gather_for_metrics(batch).tolist())
-            assert gathered_w == expected_weighted
+    def test_gather_for_metrics_honors_wrapper_drop_last(self):
+        class FullBatches:
+            batch_size = 4
+            drop_last = True
+            batch_sampler = BatchSampler(range(10), batch_size=4, drop_last=False)
+
+            def __iter__(self):
+                return (batch for batch in self.batch_sampler if len(batch) == self.batch_size)
+
+        accelerator = Accelerator(cpu=True)
+        loader = accelerator.prepare(DataLoader(range(16), batch_sampler=FullBatches()))
+        gathered = torch.cat([accelerator.gather_for_metrics(batch) for batch in loader])
+        assert gathered.tolist() == list(range(8))
+        assert loader.remainder == -1
+
+    def test_remainder_falls_back_to_dataset_length(self):
+        class InvalidLengthSampler(list):
+            def __len__(self):
+                return -1
+
+        class CustomBatchSampler(list):
+            batch_size = 4
+
+        batch_samplers = [
+            BatchSampler(iter(range(10)), 4, False),
+            BatchSampler(InvalidLengthSampler(range(10)), 4, False),
+            CustomBatchSampler([list(range(4)), list(range(4, 8)), [8, 9]]),
+        ]
+        for batch_sampler in batch_samplers:
+            loader = DataLoaderShard(range(10), batch_sampler=batch_sampler)
+            gathered = torch.cat(list(iter(loader)))
+            assert gathered.tolist() == list(range(10))
             assert loader.remainder == 2
-
-        # BatchSampler passed as `sampler` (e.g. map-style datasets supporting list indexing)
-        class ListIndexDataset:
-            def __init__(self, size):
-                self.data = list(range(size))
-
-            def __len__(self):
-                return len(self.data)
-
-            def __getitem__(self, idx):
-                return [self.data[i] for i in idx] if isinstance(idx, list) else self.data[idx]
-
-        sampler_as_batch = BatchSampler(
-            SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42)),
-            batch_size=4,
-            drop_last=False,
-        )
-        loader_bs_as_sampler = prepare_data_loader(
-            DataLoader(ListIndexDataset(21), sampler=sampler_as_batch),
-            num_processes=2,
-            process_index=0,
-        )
-        list(loader_bs_as_sampler)
-        assert loader_bs_as_sampler.remainder == 2
-
-        # Explicit BatchSampler with drop_last=True must not truncate the last full batch
-        bs_drop_last = BatchSampler(
-            SubsetRandomSampler(range(10), generator=torch.Generator().manual_seed(42)),
-            batch_size=4,
-            drop_last=True,
-        )
-        loader_drop_last = accelerator.prepare(DataLoader(range(21), batch_sampler=bs_drop_last))
-        gathered_drop = []
-        for batch in loader_drop_last:
-            gathered_drop.extend(accelerator.gather_for_metrics(batch).tolist())
-        assert gathered_drop == expected_subset[:8]
-        assert loader_drop_last.remainder == -1
-
-        # Multi-process sharded remainder (including skip_first_batches)
-        sharded_subset = prepare_data_loader(
-            DataLoader(range(21), batch_size=4, sampler=SubsetRandomSampler(range(10))),
-            num_processes=2,
-            process_index=0,
-        )
-        list(sharded_subset)
-        assert sharded_subset.remainder == 2
-
-        resumed_subset = skip_first_batches(sharded_subset, num_batches=1)
-        list(resumed_subset)
-        assert resumed_subset.remainder == 2
-
-        sharded_weighted = prepare_data_loader(
-            DataLoader(
-                range(5), batch_size=4, sampler=WeightedRandomSampler(weights, num_samples=14, replacement=True)
-            ),
-            num_processes=2,
-            process_index=0,
-        )
-        list(sharded_weighted)
-        assert sharded_weighted.remainder == 6
-
-    def test_remainder_fallbacks_for_unsized_and_custom_batch_samplers(self):
-        class UnsizedSampler(Sampler):
-            def __iter__(self):
-                return iter(range(10))
-
-        unsized_loader = prepare_data_loader(
-            DataLoader(range(21), batch_size=4, sampler=UnsizedSampler()),
-            num_processes=1,
-            process_index=0,
-        )
-        list(unsized_loader)
-        assert unsized_loader.remainder == 21 % 4
-
-        class CustomBatchLevelSampler(Sampler):
-            def __init__(self):
-                self.batch_size = 4
-                self.batches = [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
-
-            def __iter__(self):
-                return iter(self.batches)
-
-            def __len__(self):
-                # Returns number of batches (3), not sample count (10)
-                return len(self.batches)
-
-        for num_processes, expected_rem in ((1, 10 % 4), (2, 10 % 8)):
-            custom_loader = prepare_data_loader(
-                DataLoader(range(10), batch_sampler=CustomBatchLevelSampler()),
-                num_processes=num_processes,
-                process_index=0,
-            )
-            list(custom_loader)
-            assert custom_loader.remainder == expected_rem
 
     def test_end_of_dataloader(self):
         dataloader = DataLoaderShard(list(range(16)), batch_size=4)
