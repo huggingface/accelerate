@@ -144,9 +144,17 @@ def get_gpu_info():
     Largely based on the `gputil` library.
     """
     # Returns as list of `n` GPUs and their names
-    output = subprocess.check_output(
-        [_nvidia_smi(), "--query-gpu=count,name", "--format=csv,noheader"], universal_newlines=True
-    )
+    try:
+        output = subprocess.check_output(
+            [_nvidia_smi(), "--query-gpu=count,name", "--format=csv,noheader"], universal_newlines=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        # ROCm/HIP hosts have no nvidia-smi; fall back to torch.cuda, which
+        # enumerates ROCm devices via the HIP runtime.
+        if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
+            count = torch.cuda.device_count()
+            return [torch.cuda.get_device_name(i) for i in range(count)], count
+        raise
     output = output.strip()
     gpus = output.split(os.linesep)
     # Get names from output
@@ -161,9 +169,15 @@ def get_driver_version():
 
     In the case of multiple GPUs, will return the first.
     """
-    output = subprocess.check_output(
-        [_nvidia_smi(), "--query-gpu=driver_version", "--format=csv,noheader"], universal_newlines=True
-    )
+    try:
+        output = subprocess.check_output(
+            [_nvidia_smi(), "--query-gpu=driver_version", "--format=csv,noheader"], universal_newlines=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        # ROCm/HIP hosts have no nvidia-smi; report the HIP version instead.
+        if getattr(torch.version, "hip", None) is not None:
+            return torch.version.hip
+        raise
     output = output.strip()
     return output.split(os.linesep)[0]
 
