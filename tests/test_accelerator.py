@@ -16,6 +16,7 @@ import json
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from unittest import skip, skipIf
 from unittest.mock import patch
 
@@ -320,23 +321,50 @@ class AcceleratorTester(AccelerateTestCase):
         expected = model(inputs)
 
         with tempfile.TemporaryDirectory() as tmpdirname:
-            # By setting it to 100, we will split the model int 3 shards
+            # Re-save with two shards instead of three, preserving similarly named files.
             accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors, max_shard_size=100)
-            # make sure loaded weights match
-            load_checkpoint_in_model(model, tmpdirname)
-            output = model(inputs)
-
-            # Re-saving with fewer shards must remove the shards of the previous save, and nothing else
             stem, ext = ("model", "safetensors") if use_safetensors else ("pytorch_model", "bin")
-            other_shards = {f"{stem}_ema-00001-of-00002.{ext}", f"{stem}-draft-00001-of-00002.{ext}"}
+            other_shards = {
+                f"{stem}_ema-00001-of-00002.{ext}",
+                f"{stem}-draft-00001-of-00002.{ext}",
+                f"{stem}-００００１-of-00002.{ext}",  # Full-width digits
+            }
             for name in other_shards:
-                open(os.path.join(tmpdirname, name), "w").close()
+                Path(tmpdirname, name).touch()
+
             accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors, max_shard_size=150)
-            files = set(os.listdir(tmpdirname))
-            assert not [f for f in files if "-of-00003" in f]
-            assert other_shards <= files
+            assert set(os.listdir(tmpdirname)) == other_shards | {
+                f"{stem}-00001-of-00002.{ext}",
+                f"{stem}-00002-of-00002.{ext}",
+                f"{stem}.{ext}.index.json",
+            }
+
+            reloaded = ModelForTest()
+            load_checkpoint_in_model(reloaded, tmpdirname)
+            output = reloaded(inputs)
 
         assert torch.allclose(expected, output, atol=1e-5)
+
+    @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
+    def test_save_model_change_sharding(self, use_safetensors):
+        accelerator = Accelerator()
+        model = torch.nn.Linear(2, 2)
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            torch.nn.init.ones_(model.weight)
+            accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors)
+
+            # A leftover single file would take precedence over the new shards when loading.
+            torch.nn.init.zeros_(model.weight)
+            accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors, max_shard_size=16)
+            reloaded = torch.nn.Linear(2, 2)
+            load_checkpoint_in_model(reloaded, tmpdirname)
+            assert torch.equal(reloaded.weight, model.weight)
+
+            # Switching back should remove both the shards and their index.
+            accelerator.save_model(model, tmpdirname, safe_serialization=use_safetensors)
+            weights_name = "model.safetensors" if use_safetensors else "pytorch_model.bin"
+            assert os.listdir(tmpdirname) == [weights_name]
 
     @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
     def test_save_model_offload(self, use_safetensors):

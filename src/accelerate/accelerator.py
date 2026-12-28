@@ -26,6 +26,7 @@ import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from functools import partial
+from pathlib import Path
 from types import MethodType
 from typing import Any, Callable, Union
 
@@ -3444,6 +3445,7 @@ class Accelerator:
         if safe_serialization:
             state_dict = clean_state_dict_for_safetensors(state_dict)
         weights_name = SAFE_WEIGHTS_NAME if safe_serialization else WEIGHTS_NAME
+        index_name = SAFE_WEIGHTS_INDEX_NAME if safe_serialization else WEIGHTS_INDEX_NAME
         filename_pattern = SAFE_WEIGHTS_PATTERN_NAME if safe_serialization else WEIGHTS_PATTERN_NAME
 
         from huggingface_hub import split_torch_state_dict_into_shards
@@ -3452,26 +3454,17 @@ class Accelerator:
             state_dict, filename_pattern=filename_pattern, max_shard_size=max_shard_size
         )
 
-        # Clean the folder from a previous save
-        weights_stem, weights_ext = os.path.splitext(weights_name)
-        # Match the whole name, e.g. pytorch_model-00001-of-00005.bin, so that shards of other models are kept
-        shard_name = re.compile(rf"{re.escape(weights_stem)}-\d{{5}}-of-\d{{5}}{re.escape(weights_ext)}")
-        for filename in os.listdir(save_directory):
-            full_filename = os.path.join(save_directory, filename)
-            # If we have a shard file that is not going to be replaced, we delete it, but only from the main process
-            # in distributed settings to avoid race conditions.
-            if (
-                shard_name.fullmatch(filename)
-                and os.path.isfile(full_filename)
-                and filename not in state_dict_split.filename_to_tensors.keys()
-                and PartialState().is_main_process
-            ):
-                os.remove(full_filename)
-
         # Save the model
         for filename, tensors in state_dict_split.filename_to_tensors.items():
             shard = {tensor: state_dict[tensor] for tensor in tensors}
             self.save(shard, os.path.join(save_directory, filename), safe_serialization=safe_serialization)
+
+        # Only the process that wrote the weights should write the index and clean up the previous save.
+        is_writer = (
+            self.is_local_main_process if self.project_configuration.save_on_each_node else self.is_main_process
+        )
+        if not is_writer:
+            return
 
         # Save index if sharded
         if state_dict_split.is_sharded:
@@ -3479,8 +3472,7 @@ class Accelerator:
                 "metadata": state_dict_split.metadata,
                 "weight_map": state_dict_split.tensor_to_filename,
             }
-            save_index_file = SAFE_WEIGHTS_INDEX_NAME if safe_serialization else WEIGHTS_INDEX_NAME
-            save_index_file = os.path.join(save_directory, save_index_file)
+            save_index_file = os.path.join(save_directory, index_name)
             with open(save_index_file, "w", encoding="utf-8") as f:
                 content = json.dumps(index, indent=2, sort_keys=True) + "\n"
                 f.write(content)
@@ -3490,8 +3482,18 @@ class Accelerator:
                 f"index located at {save_index_file}."
             )
         else:
-            path_to_weights = os.path.join(save_directory, WEIGHTS_NAME)
+            path_to_weights = os.path.join(save_directory, weights_name)
             logger.info(f"Model weights saved in {path_to_weights}")
+
+        # Remove stale files only after saving succeeds. A single weights file takes precedence over an index on load.
+        obsolete_name = weights_name if state_dict_split.is_sharded else index_name
+        weights_stem, weights_ext = os.path.splitext(weights_name)
+        shard_name = re.compile(rf"{re.escape(weights_stem)}-\d{{5}}-of-\d{{5}}{re.escape(weights_ext)}", re.ASCII)
+        for path in Path(save_directory).iterdir():
+            if path.name in state_dict_split.filename_to_tensors:
+                continue
+            if (path.name == obsolete_name or shard_name.fullmatch(path.name)) and path.is_file():
+                path.unlink(missing_ok=True)
 
     def register_save_state_pre_hook(self, hook: Callable[..., None]) -> hooks.RemovableHandle:
         """
