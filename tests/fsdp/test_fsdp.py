@@ -19,6 +19,7 @@ import tempfile
 from contextlib import nullcontext
 
 import torch
+from parameterized import parameterized
 from transformers import AutoModel
 
 from accelerate.accelerator import Accelerator
@@ -72,6 +73,81 @@ if is_fp16_available():
     dtypes.append(FP16)
 if is_bf16_available():
     dtypes.append(BF16)
+
+
+@require_peft
+class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
+    @parameterized.expand(["wrapped", "injected"])
+    def test_prepare_retie_with_lora_embeddings(self, adapter_mode):
+        """Retie the base weights before sharding and after loading, keeping the LoRA adapters."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from peft import LoraConfig, get_peft_model, inject_adapter_in_model
+
+        try:
+            from transformers import Qwen3Config, Qwen3ForCausalLM
+        except ImportError:
+            self.skipTest("Qwen3 requires a recent Transformers version")
+
+        from accelerate.utils.fsdp_utils import fsdp2_prepare_model
+
+        config = Qwen3Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            tie_word_embeddings=True,
+        )
+        model = Qwen3ForCausalLM(config)
+        lora_config = LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "lm_head"])
+        if adapter_mode == "wrapped":
+            model = get_peft_model(model, lora_config)
+        else:
+            # Transformers' add_adapter injects the layers without wrapping the model in PeftModel.
+            inject_adapter_in_model(lora_config, model)
+        input_embeddings = model.get_input_embeddings()
+        output_embeddings = model.get_output_embeddings()
+        adapter_weights = {name: param.detach().clone() for name, param in model.named_parameters() if "lora_" in name}
+
+        plugin = SimpleNamespace(
+            set_auto_wrap_policy=lambda model: None,
+            auto_wrap_policy=None,
+            reshard_after_forward=True,
+            cpu_offload=None,
+            mixed_precision_policy=None,
+            cpu_ram_efficient_loading=True,
+            ignored_modules=None,
+        )
+        accelerator = SimpleNamespace(
+            state=SimpleNamespace(fsdp_plugin=plugin),
+            device=torch.device("cpu"),
+            is_main_process=True,
+            mixed_precision="no",
+            torch_device_mesh=None,
+        )
+
+        def check_weights_before_sharding(*args, **kwargs):
+            self.assertIs(input_embeddings.weight, output_embeddings.weight)
+
+        def load_weights(accelerator, model, state, **kwargs):
+            # Loading replaces the meta parameters and breaks their shared identity.
+            model.load_state_dict(state, assign=True)
+            self.assertIsNot(input_embeddings.weight, output_embeddings.weight)
+
+        with (
+            patch("torch.distributed.fsdp.fully_shard", side_effect=check_weights_before_sharding),
+            patch("accelerate.utils.fsdp_utils.fsdp2_load_full_state_dict", side_effect=load_weights),
+        ):
+            fsdp2_prepare_model(accelerator, model)
+
+        self.assertIs(model.get_input_embeddings(), input_embeddings)
+        self.assertIs(model.get_output_embeddings(), output_embeddings)
+        self.assertIs(input_embeddings.weight, output_embeddings.weight)
+        for name, expected in adapter_weights.items():
+            torch.testing.assert_close(model.get_parameter(name), expected)
 
 
 @require_peft
