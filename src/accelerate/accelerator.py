@@ -26,6 +26,7 @@ import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from functools import partial
+from pathlib import Path
 from types import MethodType
 from typing import Any, Callable, Union
 
@@ -3427,6 +3428,29 @@ class Accelerator:
             safe_serialization=safe_serialization,
         )
 
+    @staticmethod
+    def _get_previous_shards(index_path: Path, filename_pattern: str) -> set[str]:
+        """Only trust an index that lists a complete set of shards in this format."""
+        if not index_path.is_file() or index_path.is_symlink():
+            return set()
+
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
+            return set()
+
+        filenames = index["weight_map"].values()
+        if not all(isinstance(name, str) for name in filenames):
+            return set()
+        shards = set(filenames)
+        count = len(shards)
+        if count < 2:
+            return set()
+        expected = {filename_pattern.format(suffix=f"-{i:05d}-of-{count:05d}") for i in range(1, count + 1)}
+        return expected if shards == expected else set()
+
     def save_model(
         self,
         model: torch.nn.Module,
@@ -3487,6 +3511,7 @@ class Accelerator:
         if safe_serialization:
             state_dict = clean_state_dict_for_safetensors(state_dict)
         weights_name = SAFE_WEIGHTS_NAME if safe_serialization else WEIGHTS_NAME
+        index_name = SAFE_WEIGHTS_INDEX_NAME if safe_serialization else WEIGHTS_INDEX_NAME
         filename_pattern = SAFE_WEIGHTS_PATTERN_NAME if safe_serialization else WEIGHTS_PATTERN_NAME
 
         from huggingface_hub import split_torch_state_dict_into_shards
@@ -3495,50 +3520,47 @@ class Accelerator:
             state_dict, filename_pattern=filename_pattern, max_shard_size=max_shard_size
         )
 
-        # Clean the folder from a previous save
-        for filename in os.listdir(save_directory):
-            full_filename = os.path.join(save_directory, filename)
-            # If we have a shard file that is not going to be replaced, we delete it, but only from the main process
-            # in distributed settings to avoid race conditions.
-            weights_no_suffix = weights_name.replace(".bin", "")
-
-            # make sure that file to be deleted matches format of sharded file, e.g. pytorch_model-00001-of-00005
-            filename_no_suffix = filename.replace(".bin", "")
-            reg = re.compile(r"(.*?)-\d{5}-of-\d{5}")
-
-            if (
-                filename.startswith(weights_no_suffix)
-                and os.path.isfile(full_filename)
-                and filename not in state_dict_split.filename_to_tensors.keys()
-                and reg.fullmatch(filename_no_suffix) is not None
-                and PartialState().is_main_process
-            ):
-                os.remove(full_filename)
-
         # Save the model
-        for filename, tensors in state_dict_split.filename_to_tensors.items():
+        shards = state_dict_split.filename_to_tensors
+        for filename, tensors in shards.items():
             shard = {tensor: state_dict[tensor] for tensor in tensors}
             self.save(shard, os.path.join(save_directory, filename), safe_serialization=safe_serialization)
 
-        # Save index if sharded
+        # Only the process that wrote the weights should write the index and clean up the previous save.
+        is_writer = (
+            self.is_local_main_process if self.project_configuration.save_on_each_node else self.is_main_process
+        )
+        if not is_writer:
+            return
+
+        # Read the previous index before replacing it. Unlisted files may belong to another checkpoint.
+        index_path = Path(save_directory) / index_name
+        stale_files = self._get_previous_shards(index_path, filename_pattern).difference(shards)
         if state_dict_split.is_sharded:
             index = {
                 "metadata": state_dict_split.metadata,
                 "weight_map": state_dict_split.tensor_to_filename,
             }
-            save_index_file = SAFE_WEIGHTS_INDEX_NAME if safe_serialization else WEIGHTS_INDEX_NAME
-            save_index_file = os.path.join(save_directory, save_index_file)
-            with open(save_index_file, "w", encoding="utf-8") as f:
+            with index_path.open("w", encoding="utf-8") as f:
                 content = json.dumps(index, indent=2, sort_keys=True) + "\n"
                 f.write(content)
             logger.info(
                 f"The model is bigger than the maximum size per checkpoint ({max_shard_size}) and is going to be "
-                f"split in {len(state_dict_split.filename_to_tensors)} checkpoint shards. You can find where each parameters has been saved in the "
-                f"index located at {save_index_file}."
+                f"split in {len(shards)} checkpoint shards. You can find where each parameter has been saved in the "
+                f"index located at {index_path}."
             )
+            # A leftover single weights file would take precedence over the new shards on load.
+            stale_files.add(weights_name)
         else:
-            path_to_weights = os.path.join(save_directory, WEIGHTS_NAME)
+            path_to_weights = os.path.join(save_directory, weights_name)
             logger.info(f"Model weights saved in {path_to_weights}")
+            if stale_files:
+                stale_files.add(index_name)
+
+        for name in stale_files:
+            path = Path(save_directory) / name
+            if path.is_file():
+                path.unlink(missing_ok=True)
 
     def register_save_state_pre_hook(self, hook: Callable[..., None]) -> hooks.RemovableHandle:
         """
