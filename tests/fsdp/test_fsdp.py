@@ -17,6 +17,7 @@ import functools
 import os
 import tempfile
 from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 import torch
 from parameterized import parameterized
@@ -54,6 +55,7 @@ from accelerate.utils.fsdp_utils import (
     disable_fsdp_ram_efficient_loading,
     enable_fsdp_ram_efficient_loading,
     fsdp2_prepare_auto_wrap_policy,
+    fsdp2_prepare_model,
     load_fsdp_optimizer,
     save_fsdp_optimizer,
 )
@@ -246,6 +248,35 @@ class FSDP2OptimizerScalerStateTest(AccelerateTestCase):
 
         assert scaler.state_dict() == expected
         assert optimizer.state
+
+
+class FSDP2PrepareModelTest(AccelerateTestCase):
+    def setUp(self):
+        super().setUp()
+        self.accelerator = Accelerator(cpu=True)
+        self.accelerator.state.fsdp_plugin = FullyShardedDataParallelPlugin(fsdp_version=2)
+
+    def test_model_without_embedding_accessors(self):
+        model = torch.nn.Linear(4, 4)
+        model.get_input_embeddings = Mock(side_effect=NotImplementedError)
+        model.get_output_embeddings = Mock(side_effect=NotImplementedError)
+
+        with patch("torch.distributed.fsdp.fully_shard") as fully_shard:
+            result = fsdp2_prepare_model(self.accelerator, model)
+
+        assert result is model
+        assert [call.args[0] for call in fully_shard.call_args_list] == [model]
+
+    def test_output_head_sharded_without_input_embeddings(self):
+        head = torch.nn.Linear(4, 4)
+        model = torch.nn.Sequential(head)
+        model.get_input_embeddings = Mock(side_effect=NotImplementedError)
+        model.get_output_embeddings = Mock(return_value=head)
+
+        with patch("torch.distributed.fsdp.fully_shard") as fully_shard:
+            fsdp2_prepare_model(self.accelerator, model)
+
+        assert [call.args[0] for call in fully_shard.call_args_list] == [[head], model]
 
 
 @require_non_cpu
