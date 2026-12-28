@@ -17,6 +17,7 @@ import functools
 import os
 import tempfile
 from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import AutoModel
@@ -53,6 +54,7 @@ from accelerate.utils.fsdp_utils import (
     disable_fsdp_ram_efficient_loading,
     enable_fsdp_ram_efficient_loading,
     fsdp2_prepare_auto_wrap_policy,
+    fsdp2_prepare_model,
     load_fsdp_optimizer,
     save_fsdp_optimizer,
 )
@@ -173,42 +175,32 @@ class FSDP2OptimizerScalerStateTest(AccelerateTestCase):
 
 
 class FSDP2PrepareModelTest(AccelerateTestCase):
+    def setUp(self):
+        super().setUp()
+        self.accelerator = Accelerator(cpu=True)
+        self.accelerator.state.fsdp_plugin = FullyShardedDataParallelPlugin(fsdp_version=2)
+
     def test_model_without_embedding_accessors(self):
-        """Models that do not expose embeddings can still be prepared with FSDP2."""
-        from unittest.mock import Mock, patch
+        model = torch.nn.Linear(4, 4)
+        model.get_input_embeddings = Mock(side_effect=NotImplementedError)
+        model.get_output_embeddings = Mock(side_effect=NotImplementedError)
 
-        from accelerate.utils.fsdp_utils import fsdp2_prepare_model
-
-        class ModelWithoutEmbeddings(torch.nn.Sequential):
-            def get_input_embeddings(self):
-                raise NotImplementedError
-
-            def get_output_embeddings(self):
-                raise NotImplementedError
-
-        model = ModelWithoutEmbeddings(torch.nn.Linear(4, 4))
-        accelerator = Mock(
-            mixed_precision="no",
-            torch_device_mesh=None,
-            device=torch.device("cpu"),
-            is_main_process=True,
-        )
-        accelerator.state.fsdp_plugin = Mock(
-            mixed_precision_policy=None,
-            reshard_after_forward=True,
-            cpu_offload=None,
-            cpu_ram_efficient_loading=False,
-            ignored_modules=None,
-        )
-
-        with (
-            patch("torch.distributed.fsdp.fully_shard") as fully_shard,
-            patch("accelerate.utils.fsdp_utils.fsdp2_prepare_auto_wrap_policy", return_value=None),
-        ):
-            result = fsdp2_prepare_model(accelerator, model)
+        with patch("torch.distributed.fsdp.fully_shard") as fully_shard:
+            result = fsdp2_prepare_model(self.accelerator, model)
 
         assert result is model
-        fully_shard.assert_called_once()
+        assert [call.args[0] for call in fully_shard.call_args_list] == [model]
+
+    def test_output_head_sharded_without_input_embeddings(self):
+        head = torch.nn.Linear(4, 4)
+        model = torch.nn.Sequential(head)
+        model.get_input_embeddings = Mock(side_effect=NotImplementedError)
+        model.get_output_embeddings = Mock(return_value=head)
+
+        with patch("torch.distributed.fsdp.fully_shard") as fully_shard:
+            fsdp2_prepare_model(self.accelerator, model)
+
+        assert [call.args[0] for call in fully_shard.call_args_list] == [[head], model]
 
 
 @require_non_cpu
