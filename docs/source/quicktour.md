@@ -142,7 +142,7 @@ For more complex cases (e.g. 2D tensors, don't want to concatenate tensors, dict
 > [!TIP]
 > Data at the end of a dataset may be duplicated so the batch can be equally divided among all workers. The [`~Accelerator.gather_for_metrics`] method automatically removes the duplicated data to calculate a more accurate metric.
 
-With a device mesh, [`~Accelerator.gather_for_metrics`] automatically gathers across data-parallel ranks so samples shared by tensor, context, or sequence parallel ranks are counted once. Each rank that shares a sample must already have its complete predictions and targets. Reconstruct any sharded outputs first. Use [`~Accelerator.gather`] when you need to gather across every process.
+With a device mesh, [`~Accelerator.gather_for_metrics`] automatically gathers across data-parallel ranks so samples shared by tensor, context, or sequence parallel ranks are counted once. Each rank that shares a sample must already have its complete predictions and targets. Reconstruct any sharded outputs first. Pass `use_world=True` to restore the previous global gathering behavior, including last-batch trimming.
 
 ## Big Model Inference
 

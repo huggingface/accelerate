@@ -71,18 +71,25 @@ def _check_mesh_gather():
     accelerator = Accelerator(cpu=True)
     mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp_shard", "tp"))
 
-    # Each sample should appear once, with or without a mesh, including the last batch.
+    # Default gathering counts each sample once. The override preserves global gathering and trimming.
     for device_mesh in (None, mesh):
         accelerator.state.device_mesh = device_mesh
         dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
-        tensors, nested, objects = [], [], []
-        for batch in dataloader:
-            tensors.extend(accelerator.gather_for_metrics(batch).tolist())
-            output = accelerator.gather_for_metrics({"labels": batch + 10})
-            nested.extend(output["labels"].tolist())
-            objects.extend(accelerator.gather_for_metrics(batch.tolist()))
-        assert tensors == objects == list(range(7))
-        assert nested == list(range(10, 17))
+        for use_world in (False, True):
+            tensors, nested, objects, forced_objects = [], [], [], []
+            for batch in dataloader:
+                tensors.extend(accelerator.gather_for_metrics(batch, use_world=use_world).tolist())
+                output = accelerator.gather_for_metrics({"labels": batch + 10}, use_world=use_world)
+                nested.extend(output["labels"].tolist())
+                objects.extend(accelerator.gather_for_metrics(batch.tolist(), use_world=use_world))
+                forced_objects.extend(
+                    accelerator.gather_for_metrics(batch, use_gather_object=True, use_world=use_world)
+                )
+            expected = list(range(7))
+            if device_mesh is not None and use_world:
+                expected = [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4]
+            assert tensors == objects == forced_objects == expected
+            assert nested == [value + 10 for value in expected]
 
     # The general-purpose gather still includes every rank.
     ranks = accelerator.gather(torch.tensor([accelerator.process_index]))
@@ -103,6 +110,8 @@ def _check_mesh_gather():
     dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
     samples = [value for batch in dataloader for value in accelerator.gather_for_metrics(batch)]
     assert samples == list(range(7))
+    ranks = accelerator.gather_for_metrics(torch.tensor([accelerator.process_index]), use_world=True)
+    assert ranks.tolist() == [0, 1, 2, 3]
 
 
 class MeshGatherForMetricsTester(unittest.TestCase):
