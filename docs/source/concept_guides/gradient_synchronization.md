@@ -80,14 +80,15 @@ for index, batch in enumerate(dataloader):
         with ddp_model.no_sync():
             # Gradients only accumulate
             outputs = ddp_model(inputs)
-            loss = loss_func(outputs)
+            loss = loss_func(outputs, targets)
             accelerator.backward(loss)
     else:
         # Gradients finally sync
         outputs = ddp_model(inputs)
-        loss = loss_func(outputs)
+        loss = loss_func(outputs, targets)
         accelerator.backward(loss)
         optimizer.step()
+        optimizer.zero_grad()
 ```
 
 In Accelerate to make this an API that can be called no matter the training device (though it may not do anything if you are not in a distributed system!),
@@ -109,23 +110,25 @@ In Accelerate to make this an API that can be called no matter the training devi
       else:
           # Gradients finally sync
           outputs = ddp_model(inputs)
-          loss = loss_func(outputs)
+          loss = loss_func(outputs, targets)
           accelerator.backward(loss)
           optimizer.step()
           optimizer.zero_grad()
 ```
 
-As you may expect, the [`~Accelerator.accumulate`] function wraps around this conditional check by keeping track of the current batch number, leaving you with the final
-gradient accumulation API:
+The `no_sync` examples above sum gradients across all batches and update the model once at the end of the dataloader.
+To update every four batches, set `gradient_accumulation_steps=4` when creating the [`Accelerator`].
+[`~Accelerator.backward`] then divides each loss by four, and [`~Accelerator.accumulate`] handles synchronization.
 
 ```python
+accelerator = Accelerator(gradient_accumulation_steps=4)
 model, dataloader, optimizer = accelerator.prepare(model, dataloader, optimizer)
 
 for batch in dataloader:
     with accelerator.accumulate(model):
         inputs, targets = batch
         outputs = model(inputs)
-        loss = loss_function(outputs, targets)
+        loss = loss_func(outputs, targets)
         accelerator.backward(loss)
         optimizer.step()
         optimizer.zero_grad()

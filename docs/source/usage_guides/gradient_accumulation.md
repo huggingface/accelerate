@@ -119,10 +119,10 @@ As you can see the [`Accelerator`] is able to keep track of the batch number you
 
 <Tip>
 
-Accelerate skips the scheduler step while gradients accumulate. When creating a step-based schedule, count optimizer
-updates. For example, on one process, 12 batches with `gradient_accumulation_steps=4` give 3 updates per epoch.
-Count a final partial update if the dataloader length is not divisible by the accumulation factor. With multiple
-processes and `split_batches=False`, the prepared scheduler advances by `accelerator.num_processes` steps per update.
+By default, Accelerate skips the scheduler step while gradients accumulate. Count optimizer updates using the length
+of the **prepared dataloader** on one process. For example, 13 batches with `gradient_accumulation_steps=4` give
+4 updates per epoch, including one for the final batch. With `split_batches=False`, multiply the total number of
+updates by `accelerator.num_processes` to get the schedule length. With `split_batches=True`, use the update count directly.
 
 </Tip>
 
