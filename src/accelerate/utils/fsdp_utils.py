@@ -29,6 +29,7 @@ import torch
 from ..logging import get_logger
 from .constants import FSDP_MODEL_NAME, OPTIMIZER_NAME, SAFE_WEIGHTS_NAME, WEIGHTS_NAME
 from .dataclasses import get_module_class_from_name
+from .imports import is_peft_available
 from .modeling import get_non_persistent_buffers, is_peft_model
 from .other import get_module_children_bottom_up, is_compiled_module, save
 from .versions import is_torch_version
@@ -741,7 +742,8 @@ def _fsdp2_retie_weights(model):
     """Tie model weights through PEFT tuner layers without replacing the adapters."""
     if not hasattr(model, "tie_weights"):
         return
-    if not is_peft_model(model):
+    # Both PeftModel and models with adapters injected in place expose peft_config.
+    if not hasattr(model, "peft_config") or not is_peft_available():
         model.tie_weights()
         return
 
@@ -751,12 +753,12 @@ def _fsdp2_retie_weights(model):
     # layers expose that weight as a property, so temporarily expose their base
     # layers to tie_weights and restore the original wrappers even on failure.
     wrappers = []
-    for parent in list(model.modules()):
-        for name, child in list(parent._modules.items()):
-            if isinstance(child, BaseTunerLayer):
-                wrappers.append((parent, name, child))
-                parent._modules[name] = child.get_base_layer()
     try:
+        for parent in list(model.modules()):
+            for name, child in list(parent._modules.items()):
+                if isinstance(child, BaseTunerLayer):
+                    wrappers.append((parent, name, child))
+                    parent._modules[name] = child.get_base_layer()
         model.tie_weights()
     finally:
         for parent, name, child in reversed(wrappers):

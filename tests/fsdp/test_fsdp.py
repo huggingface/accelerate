@@ -19,6 +19,7 @@ import tempfile
 from contextlib import nullcontext
 
 import torch
+from parameterized import parameterized
 from transformers import AutoModel
 
 from accelerate.accelerator import Accelerator
@@ -76,11 +77,12 @@ if is_bf16_available():
 
 @require_peft
 class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
-    def test_prepare_retie_with_lora_embeddings(self):
+    @parameterized.expand(["wrapped", "injected"])
+    def test_prepare_retie_with_lora_embeddings(self, adapter_mode):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, get_peft_model, inject_adapter_in_model
 
         try:
             from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -98,10 +100,13 @@ class FSDP2PeftTiedWeightsTest(AccelerateTestCase):
             num_key_value_heads=2,
             tie_word_embeddings=True,
         )
-        model = get_peft_model(
-            Qwen3ForCausalLM(config),
-            LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "lm_head"]),
-        )
+        model = Qwen3ForCausalLM(config)
+        lora_config = LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "lm_head"])
+        if adapter_mode == "wrapped":
+            model = get_peft_model(model, lora_config)
+        else:
+            # Transformers' add_adapter injects the layers without wrapping the model in PeftModel.
+            inject_adapter_in_model(lora_config, model)
         plugin = SimpleNamespace(
             set_auto_wrap_policy=lambda model: None,
             reshard_after_forward=True,
