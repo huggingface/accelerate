@@ -142,6 +142,8 @@ For more complex cases (e.g. 2D tensors, don't want to concatenate tensors, dict
 > [!TIP]
 > Data at the end of a dataset may be duplicated so the batch can be equally divided among all workers. The [`~Accelerator.gather_for_metrics`] method automatically removes the duplicated data to calculate a more accurate metric.
 
+By default, [`~Accelerator.gather_for_metrics`] gathers across every process. With a device mesh, pass `use_world=False` to gather across data-parallel ranks so samples shared by tensor, context, or sequence parallel ranks are counted once. Each rank that shares a sample must already have its complete predictions and targets. Reconstruct any sharded outputs first. Last-batch trimming applies in both cases.
+
 ## Big Model Inference
 
 Accelerate's Big Model Inference has two main features, [`~accelerate.init_empty_weights`] and [`~accelerate.load_checkpoint_and_dispatch`], to load large models for inference that typically don't fit into memory.
