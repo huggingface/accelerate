@@ -14,6 +14,7 @@
 import builtins
 import os
 import pickle
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,6 +67,7 @@ from accelerate.utils import (
     save,
     send_to_device,
 )
+from accelerate.utils.environment import check_cuda_p2p_ib_support, get_driver_version, get_gpu_info
 from accelerate.utils.operations import is_namedtuple
 
 
@@ -75,6 +77,38 @@ if is_torch_xla_available():
     from torch_xla.experimental.spmd_fully_sharded_data_parallel import SpmdFullyShardedDataParallel as FSDPv2
 
 ExampleNamedTuple = namedtuple("ExampleNamedTuple", "a b c")
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.CalledProcessError(1, "nvidia-smi")])
+def test_gpu_info_rocm_fallback(error):
+    with (
+        patch("subprocess.check_output", side_effect=error),
+        patch("torch.version.hip", "6.4"),
+        patch("torch.cuda") as cuda,
+    ):
+        cuda.is_available.return_value = True
+        cuda.device_count.return_value = 2
+        cuda.get_device_name.side_effect = lambda i: f"AMD GPU {i}"
+        assert get_gpu_info() == (["AMD GPU 0", "AMD GPU 1"], 2)
+        assert get_driver_version() == "6.4"
+
+
+def test_gpu_info_without_hip_preserves_nvidia_smi_error():
+    with patch("torch.version.hip", None), patch("subprocess.check_output", side_effect=FileNotFoundError):
+        with pytest.raises(FileNotFoundError):
+            get_gpu_info()
+        with pytest.raises(FileNotFoundError):
+            get_driver_version()
+
+
+def test_cuda_p2p_check_does_not_initialize_hip():
+    with (
+        patch("torch.version.hip", "6.4"),
+        patch("subprocess.check_output", side_effect=FileNotFoundError),
+        patch("torch.cuda") as cuda,
+    ):
+        assert check_cuda_p2p_ib_support()
+        assert not cuda.mock_calls
 
 
 class UtilsTester(unittest.TestCase):
