@@ -108,7 +108,7 @@ def do_my_thing():
 Use the [`~Accelerator.on_local_process`] method and specify the local process index to execute a function on.
 
 ```py
-@accelerator.on_local_process(local_process_idx=0)
+@accelerator.on_local_process(local_process_index=0)
 def do_my_thing():
     "Something done on process index 0 on each server"
     do_thing_on_index_zero_on_each_server()
