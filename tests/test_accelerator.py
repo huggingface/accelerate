@@ -328,6 +328,7 @@ class AcceleratorTester(AccelerateTestCase):
                 f"{stem}_ema-00001-of-00002.{ext}",
                 f"{stem}-draft-00001-of-00002.{ext}",
                 f"{stem}-００００１-of-00002.{ext}",  # Full-width digits
+                f"{stem}-00001-of-00009.{ext}",  # Not part of the previous checkpoint
             }
             for name in other_shards:
                 Path(tmpdirname, name).touch()
@@ -344,6 +345,25 @@ class AcceleratorTester(AccelerateTestCase):
             output = reloaded(inputs)
 
         assert torch.allclose(expected, output, atol=1e-5)
+
+    @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
+    def test_save_model_preserves_unrelated_files(self, use_safetensors):
+        accelerator = Accelerator()
+        model = torch.nn.Linear(2, 2)
+        stem, ext = ("model", "safetensors") if use_safetensors else ("pytorch_model", "bin")
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            directory = Path(tmpdirname)
+            index = directory / f"{stem}.{ext}.index.json"
+            unrelated = directory / "notes.txt"
+            unrelated.write_text("keep me")
+            shard = directory / f"{stem}-00001-of-00002.{ext}"
+            shard.touch()
+            index.write_text(json.dumps({"weight_map": {"weight": shard.name, "bias": unrelated.name}}))
+
+            accelerator.save_model(model, directory, safe_serialization=use_safetensors)
+            assert unrelated.read_text() == "keep me"
+            assert shard.exists()
+            assert index.exists()
 
     @parameterized.expand([True, False], name_func=parameterized_custom_name_func)
     def test_save_model_change_sharding(self, use_safetensors):

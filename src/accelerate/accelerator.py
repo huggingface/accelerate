@@ -3385,6 +3385,29 @@ class Accelerator:
             safe_serialization=safe_serialization,
         )
 
+    @staticmethod
+    def _get_previous_shards(index_path: Path, filename_pattern: str) -> set[str]:
+        """Only trust an index that lists a complete set of shards in this format."""
+        if not index_path.is_file() or index_path.is_symlink():
+            return set()
+
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
+            return set()
+
+        filenames = index["weight_map"].values()
+        if not all(isinstance(name, str) for name in filenames):
+            return set()
+        shards = set(filenames)
+        count = len(shards)
+        if count < 2:
+            return set()
+        expected = {filename_pattern.format(suffix=f"-{i:05d}-of-{count:05d}") for i in range(1, count + 1)}
+        return expected if shards == expected else set()
+
     def save_model(
         self,
         model: torch.nn.Module,
@@ -3455,7 +3478,8 @@ class Accelerator:
         )
 
         # Save the model
-        for filename, tensors in state_dict_split.filename_to_tensors.items():
+        shards = state_dict_split.filename_to_tensors
+        for filename, tensors in shards.items():
             shard = {tensor: state_dict[tensor] for tensor in tensors}
             self.save(shard, os.path.join(save_directory, filename), safe_serialization=safe_serialization)
 
@@ -3466,33 +3490,33 @@ class Accelerator:
         if not is_writer:
             return
 
-        # Save index if sharded
+        # Read the previous index before replacing it. Unlisted files may belong to another checkpoint.
+        index_path = Path(save_directory) / index_name
+        stale_files = self._get_previous_shards(index_path, filename_pattern).difference(shards)
         if state_dict_split.is_sharded:
             index = {
                 "metadata": state_dict_split.metadata,
                 "weight_map": state_dict_split.tensor_to_filename,
             }
-            save_index_file = os.path.join(save_directory, index_name)
-            with open(save_index_file, "w", encoding="utf-8") as f:
+            with index_path.open("w", encoding="utf-8") as f:
                 content = json.dumps(index, indent=2, sort_keys=True) + "\n"
                 f.write(content)
             logger.info(
                 f"The model is bigger than the maximum size per checkpoint ({max_shard_size}) and is going to be "
-                f"split in {len(state_dict_split.filename_to_tensors)} checkpoint shards. You can find where each parameters has been saved in the "
-                f"index located at {save_index_file}."
+                f"split in {len(shards)} checkpoint shards. You can find where each parameter has been saved in the "
+                f"index located at {index_path}."
             )
+            # A leftover single weights file would take precedence over the new shards on load.
+            stale_files.add(weights_name)
         else:
             path_to_weights = os.path.join(save_directory, weights_name)
             logger.info(f"Model weights saved in {path_to_weights}")
+            if stale_files:
+                stale_files.add(index_name)
 
-        # Remove stale files only after saving succeeds. A single weights file takes precedence over an index on load.
-        obsolete_name = weights_name if state_dict_split.is_sharded else index_name
-        weights_stem, weights_ext = os.path.splitext(weights_name)
-        shard_name = re.compile(rf"{re.escape(weights_stem)}-\d{{5}}-of-\d{{5}}{re.escape(weights_ext)}", re.ASCII)
-        for path in Path(save_directory).iterdir():
-            if path.name in state_dict_split.filename_to_tensors:
-                continue
-            if (path.name == obsolete_name or shard_name.fullmatch(path.name)) and path.is_file():
+        for name in stale_files:
+            path = Path(save_directory) / name
+            if path.is_file():
                 path.unlink(missing_ok=True)
 
     def register_save_state_pre_hook(self, hook: Callable[..., None]) -> hooks.RemovableHandle:
