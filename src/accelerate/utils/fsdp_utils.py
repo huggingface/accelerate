@@ -19,7 +19,7 @@ import shutil
 import warnings
 from collections import defaultdict
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Union
@@ -737,16 +737,6 @@ def _find_final_norm(model: torch.nn.Module) -> torch.nn.Module | None:
     return final_norm
 
 
-def _get_embedding_module(model: torch.nn.Module, accessor_name: str) -> torch.nn.Module | None:
-    accessor = getattr(model, accessor_name, None)
-    if accessor is None:
-        return None
-    try:
-        return accessor()
-    except NotImplementedError:
-        return None
-
-
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
@@ -883,10 +873,20 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             if auto_wrap_policy_func(module):
                 fully_shard(module, **fsdp2_kwargs)
 
+    # Some models inherit embedding methods that raise NotImplementedError.
+    input_embed = output_embed = None
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    if get_input_embeddings is not None:
+        with suppress(NotImplementedError):
+            input_embed = get_input_embeddings()
+
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    if get_output_embeddings is not None:
+        with suppress(NotImplementedError):
+            output_embed = get_output_embeddings()
+
     # Carve embed + tail=[final_norm, lm_head] into their own units. Tail gets `False`
     # (forward-end / backward-start uses cluster, re-gather would be unhideable).
-    input_embed = _get_embedding_module(model, "get_input_embeddings")
-    output_embed = _get_embedding_module(model, "get_output_embeddings")
     input_weight = getattr(input_embed, "weight", None)
     output_weight = getattr(output_embed, "weight", None)
     is_weights_tied = input_weight is not None and input_weight is output_weight
