@@ -1174,6 +1174,12 @@ class ModelingUtilsTester(unittest.TestCase):
         result = convert_file_size_to_int("100KB")
         assert result == (100 * (10**3))
 
+        result = convert_file_size_to_int("1TB")
+        assert result == (10**12)
+
+        result = convert_file_size_to_int("2TiB")
+        assert result == (2 * (2**40))
+
         result = convert_file_size_to_int(500)
         assert result == 500
 
