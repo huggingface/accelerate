@@ -738,7 +738,7 @@ def _find_final_norm(model: torch.nn.Module) -> torch.nn.Module | None:
     return final_norm
 
 
-def _fsdp2_retie_weights(model):
+def _retie_weights_with_peft(model):
     """Tie model weights through PEFT tuner layers without replacing the adapters."""
     if not hasattr(model, "tie_weights"):
         return
@@ -854,7 +854,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         ignored_modules_device = None
         # We need to re-tie the weights, not exactly sure why, but if we don't do this, reference to `lm_head/embed_tokens` stay hanging -> more VRAM usage
         # We assume `transformers` models have a `tie_weights` method if they support it
-        _fsdp2_retie_weights(model)
+        _retie_weights_with_peft(model)
 
     # Collect after moving to meta and tying weights, which can replace the parameter objects.
     # `ignored_params` is only supported in torch >= 2.7.0.
@@ -958,7 +958,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         # Needs to be called both here and above
         # removing this call makes the have slightly different loss
         # removing the call above leads to extra memory usage as explained in the comment above
-        _fsdp2_retie_weights(model)
+        _retie_weights_with_peft(model)
 
     return model
 
