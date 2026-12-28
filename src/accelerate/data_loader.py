@@ -395,8 +395,28 @@ class DataLoaderStateMixin:
         "Prepares the gradient state for the current dataloader"
         self.reset()
         with suppress(Exception):
-            if not self._drop_last:
-                length = getattr(self.dataset, "total_dataset_length", len(self.dataset))
+            batch_sampler = self.sampler if isinstance(self.sampler, BatchSampler) else self.batch_sampler
+            drop_last = self._drop_last
+            seen = set()
+            while batch_sampler is not None and id(batch_sampler) not in seen:
+                seen.add(id(batch_sampler))
+                drop_last = drop_last or getattr(batch_sampler, "drop_last", False)
+                if not hasattr(batch_sampler, "batch_sampler"):
+                    break
+                batch_sampler = batch_sampler.batch_sampler
+            if not drop_last:
+                if hasattr(self.dataset, "total_dataset_length"):
+                    length = self.dataset.total_dataset_length
+                else:
+                    length = None
+                    # Only an element-level sampler gives the number of examples.
+                    if isinstance(batch_sampler, BatchSampler):
+                        sampler = getattr(batch_sampler, "sampler", None)
+                        if not isinstance(sampler, BatchSampler):
+                            with suppress(TypeError, NotImplementedError, ValueError, OverflowError):
+                                length = len(sampler)
+                    if length is None:
+                        length = len(self.dataset)
                 self.remainder = length % self.total_batch_size
         self.gradient_state._add_dataloader(self)
 

@@ -18,7 +18,7 @@ import weakref
 import pytest
 import torch
 from parameterized import parameterized
-from torch.utils.data import BatchSampler, DataLoader, IterableDataset
+from torch.utils.data import BatchSampler, DataLoader, IterableDataset, SubsetRandomSampler
 
 from accelerate import Accelerator, PartialState
 from accelerate.data_loader import (
@@ -630,6 +630,13 @@ class DataLoaderTester(AccelerateTestCase):
 
         assert [batch.tolist() for batch in resumed] == [[4, 5]]
         assert resumed.remainder == -1
+
+    def test_gather_for_metrics_with_subset_sampler(self):
+        accelerator = Accelerator(cpu=True)
+        loader = accelerator.prepare(DataLoader(range(21), batch_size=4, sampler=SubsetRandomSampler(range(10))))
+        gathered = torch.cat([accelerator.gather_for_metrics(batch) for batch in loader])
+        assert sorted(gathered.tolist()) == list(range(10))
+        assert loader.remainder == 2
 
     def test_end_of_dataloader(self):
         dataloader = DataLoaderShard(list(range(16)), batch_size=4)
