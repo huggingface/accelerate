@@ -15,6 +15,7 @@ import copy
 from types import SimpleNamespace
 
 import torch
+from parameterized import parameterized
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper, offload_wrapper
 
@@ -125,28 +126,27 @@ class ActivationCheckpointingOffloadTester(AccelerateTestCase):
 
 
 class ActivationCheckpointingRNGTester(AccelerateTestCase):
-    def test_dropout_gradients_match_an_uncheckpointed_model(self):
+    @parameterized.expand([False, True])
+    def test_dropout_gradients_match_an_uncheckpointed_model(self, offload):
         # Wrapping alone needs no distributed setup, so this regression runs on CPU.
-        for offload in (False, True):
-            with self.subTest(offload=offload):
-                torch.manual_seed(0)
-                reference = nn.Sequential(nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.5), nn.Linear(8, 8)))
-                plugin = FullyShardedDataParallelPlugin(
-                    fsdp_version=2,
-                    cpu_ram_efficient_loading=False,
-                    activation_checkpointing=True,
-                    activation_checkpointing_offload=offload,
-                    auto_wrap_policy="TRANSFORMER_BASED_WRAP",
-                    transformer_cls_names_to_wrap=["Sequential"],
-                )
-                accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
-                checkpointed = fsdp2_apply_ac(accelerator, copy.deepcopy(reference))
+        torch.manual_seed(0)
+        reference = nn.Sequential(nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.5), nn.Linear(8, 8)))
+        plugin = FullyShardedDataParallelPlugin(
+            fsdp_version=2,
+            cpu_ram_efficient_loading=False,
+            activation_checkpointing=True,
+            activation_checkpointing_offload=offload,
+            auto_wrap_policy="TRANSFORMER_BASED_WRAP",
+            transformer_cls_names_to_wrap=["Sequential"],
+        )
+        accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
+        checkpointed = fsdp2_apply_ac(accelerator, copy.deepcopy(reference))
 
-                x = torch.randn(4, 8)
-                torch.manual_seed(1)
-                reference(x).sum().backward()
-                torch.manual_seed(1)
-                checkpointed(x).sum().backward()
+        x = torch.randn(4, 8)
+        torch.manual_seed(1)
+        reference(x).sum().backward()
+        torch.manual_seed(1)
+        checkpointed(x).sum().backward()
 
-                for actual, wanted in zip(checkpointed.parameters(), reference.parameters()):
-                    torch.testing.assert_close(actual.grad, wanted.grad)
+        for actual, wanted in zip(checkpointed.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual.grad, wanted.grad)
