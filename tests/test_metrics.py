@@ -71,7 +71,7 @@ def _check_mesh_gather():
     accelerator = Accelerator(cpu=True)
     mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp_shard", "tp"))
 
-    # Default gathering counts each sample once. The override preserves global gathering and trimming.
+    # Opting into data-parallel gathering counts each sample once, including the last batch.
     for device_mesh in (None, mesh):
         accelerator.state.device_mesh = device_mesh
         dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
@@ -90,6 +90,9 @@ def _check_mesh_gather():
                 expected = [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4]
             assert tensors == objects == forced_objects == expected
             assert nested == [value + 10 for value in expected]
+            if use_world:
+                defaults = [value for batch in dataloader for value in accelerator.gather_for_metrics(batch).tolist()]
+                assert defaults == expected
 
     # The general-purpose gather still includes every rank.
     ranks = accelerator.gather(torch.tensor([accelerator.process_index]))
@@ -103,12 +106,12 @@ def _check_mesh_gather():
 
     config = ParallelismConfig(dp_replicate_size=2, dp_shard_size=2)
     accelerator.state.device_mesh = config.build_device_mesh("cpu")
-    ranks = accelerator.gather_for_metrics(torch.tensor([accelerator.process_index]))
+    ranks = accelerator.gather_for_metrics(torch.tensor([accelerator.process_index]), use_world=False)
     assert ranks.tolist() == [0, 1, 2, 3]
 
     accelerator.state.device_mesh = init_device_mesh("cpu", (4,), mesh_dim_names=("tp",))
     dataloader = accelerator.prepare(DataLoader(torch.arange(7), batch_size=2))
-    samples = [value for batch in dataloader for value in accelerator.gather_for_metrics(batch)]
+    samples = [value for batch in dataloader for value in accelerator.gather_for_metrics(batch, use_world=False)]
     assert samples == list(range(7))
     ranks = accelerator.gather_for_metrics(torch.tensor([accelerator.process_index]), use_world=True)
     assert ranks.tolist() == [0, 1, 2, 3]

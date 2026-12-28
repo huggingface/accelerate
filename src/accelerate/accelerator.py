@@ -3040,14 +3040,14 @@ class Accelerator:
 
         return group
 
-    def gather_for_metrics(self, input_data, use_gather_object=False, *, use_world=False):
+    def gather_for_metrics(self, input_data, use_gather_object=False, *, use_world=True):
         """
         Gathers `input_data` and potentially drops duplicates in the last batch if on a distributed system. Should be
         used for gathering the inputs and targets for metric calculation.
 
-        When a device mesh is configured, gathers only across its data-parallel ranks to avoid duplicating samples
-        shared by tensor, context, or sequence parallel ranks. Inputs must already be complete and replicated within
-        those model-parallel groups. Without a device mesh, or with `use_world=True`, gathers across all processes.
+        By default, gathers across all processes. With `use_world=False` and a device mesh, gathers only across its
+        data-parallel ranks to avoid duplicating samples shared by tensor, context, or sequence parallel ranks. Inputs
+        must already be complete and replicated within those model-parallel groups.
 
         Args:
             input_data (`torch.Tensor`, `object`, a nested tuple/list/dictionary of `torch.Tensor`, or a nested tuple/list/dictionary of `object`):
@@ -3057,9 +3057,10 @@ class Accelerator:
                 not contain tensors). This flag can be useful for gathering tensors with different sizes that we don't
                 want to pad and concatenate along the first dimension. Using it with GPU tensors is not well supported
                 and inefficient as it incurs GPU -> CPU transfer since tensors would be pickled.
-            use_world (`bool`, *optional*, defaults to `False`):
-                Gather across all processes even when a device mesh is configured. This restores the previous global
-                gathering behavior, including last-batch trimming.
+            use_world (`bool`, *optional*, defaults to `True`):
+                Whether to gather across all processes. Set to `False` to use the device mesh's data-parallel group
+                when a mesh is configured. Without a mesh, gathering remains global. Last-batch trimming applies
+                in both cases.
 
         Example:
 
