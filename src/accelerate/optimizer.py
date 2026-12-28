@@ -59,7 +59,6 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
         self.gradient_state = GradientState()
         self.device_placement = device_placement
         self._is_overflow = False
-        self._amp_found_inf = None
 
         if self.scaler is not None:
             self._accelerate_step_called = False
@@ -169,7 +168,6 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
 
         if self.gradient_state.sync_gradients:
             if self.scaler is not None:
-                self._amp_found_inf = None
                 self.optimizer.step = self._optimizer_patched_step_method
 
                 self.scaler.step(self.optimizer, closure)
@@ -196,10 +194,6 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
     @property
     def step_was_skipped(self):
         """Whether or not the optimizer step was skipped."""
-        if self._amp_found_inf is not None:
-            # Materialize once, only when the scheduler or user needs a Python bool.
-            self._is_overflow = bool(self._amp_found_inf.item())
-            self._amp_found_inf = None
         return self._is_overflow
 
     def __getstate__(self):
@@ -212,7 +206,6 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._amp_found_inf = state.get("_amp_found_inf")
         if self.scaler is not None:
             self._accelerate_step_called = False
             self._optimizer_original_step_method = self.optimizer.step
@@ -221,14 +214,9 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
 
 def patch_optimizer_step(accelerated_optimizer: AcceleratedOptimizer, method):
     def patched_step(*args, **kwargs):
-        accelerated_optimizer._accelerate_step_called = True
-        # GradScaler removes found_inf after the call. A fused kernel can skip
-        # the update even when Python step() runs, so retain the device scalar.
-        optimizer = accelerated_optimizer.optimizer
-        if getattr(optimizer, "_step_supports_amp_scaling", False):
-            found_inf = getattr(optimizer, "found_inf", None)
-            if isinstance(found_inf, torch.Tensor):
-                accelerated_optimizer._amp_found_inf = found_inf.detach()
+        # GradScaler always calls a fused optimizer, which skips the update itself when `found_inf` is set.
+        found_inf = getattr(accelerated_optimizer.optimizer, "found_inf", None)
+        accelerated_optimizer._accelerate_step_called = found_inf is None or not bool(found_inf.item())
         return method(*args, **kwargs)
 
     return patched_step
