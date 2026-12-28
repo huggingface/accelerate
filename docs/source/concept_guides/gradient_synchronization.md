@@ -80,14 +80,15 @@ for index, batch in enumerate(dataloader):
         with ddp_model.no_sync():
             # Gradients only accumulate
             outputs = ddp_model(inputs)
-            loss = loss_func(outputs)
+            loss = loss_func(outputs, targets)
             accelerator.backward(loss)
     else:
         # Gradients finally sync
         outputs = ddp_model(inputs)
-        loss = loss_func(outputs)
+        loss = loss_func(outputs, targets)
         accelerator.backward(loss)
         optimizer.step()
+        optimizer.zero_grad()
 ```
 
 In Accelerate to make this an API that can be called no matter the training device (though it may not do anything if you are not in a distributed system!),
@@ -101,7 +102,7 @@ In Accelerate to make this an API that can be called no matter the training devi
       # Trigger gradient synchronization on the last batch
       if index != (len(dataloader)-1):
 -         with ddp_model.no_sync():
-+         with accelerator.no_sync(model):
++         with accelerator.no_sync(ddp_model):
               # Gradients only accumulate
               outputs = ddp_model(inputs)
               loss = loss_func(outputs, targets)
@@ -109,28 +110,31 @@ In Accelerate to make this an API that can be called no matter the training devi
       else:
           # Gradients finally sync
           outputs = ddp_model(inputs)
-          loss = loss_func(outputs)
+          loss = loss_func(outputs, targets)
           accelerator.backward(loss)
           optimizer.step()
           optimizer.zero_grad()
 ```
 
-As you may expect, the [`~Accelerator.accumulate`] function wraps around this conditional check by keeping track of the current batch number, leaving you with the final
-gradient accumulation API:
+The `no_sync` examples above sum gradients across all batches and update the model once at the end of the dataloader.
+To update every four batches, set `gradient_accumulation_steps=4` when creating the [`Accelerator`].
+[`~Accelerator.backward`] then divides each loss by four, and [`~Accelerator.accumulate`] handles synchronization.
 
 ```python
-ddp_model, dataloader, optimizer = accelerator.prepare(model, dataloader, optimizer)
+accelerator = Accelerator(gradient_accumulation_steps=4)
+model, dataloader, optimizer = accelerator.prepare(model, dataloader, optimizer)
 
 for batch in dataloader:
     with accelerator.accumulate(model):
-        optimizer.zero_grad()
         inputs, targets = batch
         outputs = model(inputs)
-        loss = loss_function(outputs, targets)
+        loss = loss_func(outputs, targets)
         accelerator.backward(loss)
         optimizer.step()
         optimizer.zero_grad()
 ```
+
+Clear gradients after the optimizer step. Clearing them at the start of the synchronization batch would discard the gradients accumulated on earlier batches.
 
 As a result, you should either use *`accelerator.accumulate` or `accelerator.no_sync`* when it comes to API choice. 
 

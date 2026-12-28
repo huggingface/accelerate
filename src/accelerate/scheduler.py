@@ -28,8 +28,8 @@ class AcceleratedScheduler:
     to avoid making a scheduler step too fast when gradients went overflow and there was no training step (in mixed
     precision training)
 
-    When performing gradient accumulation scheduler lengths should not be changed accordingly, Accelerate will always
-    step the scheduler to account for it.
+    With gradient accumulation, base the schedule length on optimizer updates. By default the scheduler advances
+    once per process on each update, or once in total when `split_batches=True`.
 
     Args:
         scheduler (`torch.optim.lr_scheduler._LRScheduler`):

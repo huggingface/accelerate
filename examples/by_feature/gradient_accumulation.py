@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import math
 import os
 
 import evaluate
@@ -120,11 +121,13 @@ def training_function(config, args):
     if os.environ.get("TESTING_MOCKED_DATALOADERS", None) == "1":
         config["num_epochs"] = 2
     # New Code #
-    gradient_accumulation_steps = int(args.gradient_accumulation_steps)
     # Initialize accelerator
     accelerator = Accelerator(
-        cpu=args.cpu, mixed_precision=args.mixed_precision, gradient_accumulation_steps=gradient_accumulation_steps
+        cpu=args.cpu,
+        mixed_precision=args.mixed_precision,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
     )
+    gradient_accumulation_steps = accelerator.gradient_accumulation_steps
     if accelerator.distributed_type == DistributedType.XLA and gradient_accumulation_steps > 1:
         raise NotImplementedError(
             "Gradient accumulation on TPUs is currently not supported. Pass `gradient_accumulation_steps=1`"
@@ -150,11 +153,15 @@ def training_function(config, args):
     # Instantiate optimizer
     optimizer = AdamW(params=model.parameters(), lr=lr)
 
-    # Instantiate scheduler
+    # The prepared scheduler advances only on optimizer updates, once per process
+    # unless batches are split. Each epoch also flushes its last partial update.
+    steps_per_update = 1 if accelerator.split_batches else accelerator.num_processes
+    updates_per_epoch = math.ceil(len(train_dataloader) / (gradient_accumulation_steps * steps_per_update))
+    # Keep the warmup close to 100 input batches.
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer=optimizer,
-        num_warmup_steps=100,
-        num_training_steps=(len(train_dataloader) * num_epochs),
+        num_warmup_steps=math.ceil(100 / gradient_accumulation_steps),
+        num_training_steps=updates_per_epoch * num_epochs * steps_per_update,
     )
 
     # Prepare everything

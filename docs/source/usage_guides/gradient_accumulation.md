@@ -119,8 +119,10 @@ As you can see the [`Accelerator`] is able to keep track of the batch number you
 
 <Tip>
 
-Typically with gradient accumulation, you would need to adjust the number of steps to reflect the change in total batches you are 
-training on. Accelerate automagically does this for you by default. Behind the scenes we instantiate a [`GradientAccumulationPlugin`] configured to do this.
+By default, Accelerate skips the scheduler step while gradients accumulate. Count optimizer updates using the length
+of the **prepared dataloader** on one process. For example, 13 batches with `gradient_accumulation_steps=4` give
+4 updates per epoch, including one for the final batch. With `split_batches=False`, multiply the total number of
+updates by `accelerator.num_processes` to get the schedule length. With `split_batches=True`, use the update count directly.
 
 </Tip>
 
