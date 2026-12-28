@@ -214,7 +214,9 @@ class AcceleratedOptimizer(torch.optim.Optimizer):
 
 def patch_optimizer_step(accelerated_optimizer: AcceleratedOptimizer, method):
     def patched_step(*args, **kwargs):
-        accelerated_optimizer._accelerate_step_called = True
+        # GradScaler always calls a fused optimizer, which skips the update itself when `found_inf` is set.
+        found_inf = getattr(accelerated_optimizer.optimizer, "found_inf", None)
+        accelerated_optimizer._accelerate_step_called = found_inf is None or not bool(found_inf.item())
         return method(*args, **kwargs)
 
     return patched_step
