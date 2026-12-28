@@ -11,12 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+from types import SimpleNamespace
+
 import torch
+from parameterized import parameterized
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper, offload_wrapper
 
 from accelerate.test_utils import torch_device
 from accelerate.test_utils.testing import AccelerateTestCase, require_cuda_or_xpu
+from accelerate.utils import FullyShardedDataParallelPlugin
+from accelerate.utils.fsdp_utils import fsdp2_apply_ac
 
 
 device_module = getattr(torch, torch_device, torch.cuda)
@@ -24,7 +30,7 @@ device_module = getattr(torch, torch_device, torch.cuda)
 
 def offloaded(module):
     """What `fsdp2_apply_ac` builds when `activation_checkpointing_offload` is on."""
-    return offload_wrapper(checkpoint_wrapper(module, preserve_rng_state=False))
+    return offload_wrapper(checkpoint_wrapper(module))
 
 
 class Block(nn.Module):
@@ -87,7 +93,7 @@ class ActivationCheckpointingOffloadTester(AccelerateTestCase):
             return held
 
         with_offload = held_after_forward(offloaded)
-        without = held_after_forward(lambda m: checkpoint_wrapper(m, preserve_rng_state=False))
+        without = held_after_forward(checkpoint_wrapper)
         assert with_offload < without, f"offload held {with_offload} bytes, plain held {without}"
 
     def test_caller_can_still_read_the_input(self):
@@ -117,3 +123,30 @@ class ActivationCheckpointingOffloadTester(AccelerateTestCase):
         x = torch.randn(2, 16, 64, device=torch_device, requires_grad=True)
         block(x, capture_list=captured).sum().backward()
         assert captured and captured[0].requires_grad
+
+
+class ActivationCheckpointingRNGTester(AccelerateTestCase):
+    @parameterized.expand([False, True])
+    def test_dropout_gradients_match_an_uncheckpointed_model(self, offload):
+        # Wrapping alone needs no distributed setup, so this regression runs on CPU.
+        torch.manual_seed(0)
+        reference = nn.Sequential(nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.5), nn.Linear(8, 8)))
+        plugin = FullyShardedDataParallelPlugin(
+            fsdp_version=2,
+            cpu_ram_efficient_loading=False,
+            activation_checkpointing=True,
+            activation_checkpointing_offload=offload,
+            auto_wrap_policy="TRANSFORMER_BASED_WRAP",
+            transformer_cls_names_to_wrap=["Sequential"],
+        )
+        accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
+        checkpointed = fsdp2_apply_ac(accelerator, copy.deepcopy(reference))
+
+        x = torch.randn(4, 8)
+        torch.manual_seed(1)
+        reference(x).sum().backward()
+        torch.manual_seed(1)
+        checkpointed(x).sum().backward()
+
+        for actual, wanted in zip(checkpointed.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual.grad, wanted.grad)
