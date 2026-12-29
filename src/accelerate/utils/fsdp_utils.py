@@ -424,19 +424,29 @@ def load_fsdp_optimizer(
                     else Path(input_dir)
                 )
                 logger.info(f"Loading Optimizer from {ckpt_dir}")
-                if fsdp_plugin.fsdp_version == 2:
-                    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+                if fsdp_plugin.fsdp_version == 1 and fsdp_plugin.state_dict_type == StateDictType.SHARDED_STATE_DICT:
+                    from torch.distributed.checkpoint.optimizer import load_sharded_optimizer_state_dict
 
-                    optim_state = get_optimizer_state_dict(model, _unwrap_optimizer(optimizer), options=sd_options)
+                    # A fresh FSDP1 optimizer has no moment tensors for DCP to load in place.
+                    optim_state = load_sharded_optimizer_state_dict(
+                        model_state_dict=_get_model_state_dict(model, adapter_only=adapter_only),
+                        optimizer_key="optimizer",
+                        storage_reader=dist_cp.FileSystemReader(ckpt_dir),
+                    )["optimizer"]
                 else:
-                    optim_state = FSDP.optim_state_dict(model, optimizer)
-                optim_state = {"optimizer": optim_state}
-                dist_cp.load(
-                    state_dict=optim_state,
-                    storage_reader=dist_cp.FileSystemReader(ckpt_dir),
-                    planner=DefaultLoadPlanner(),
-                )
-                optim_state = optim_state["optimizer"]
+                    if fsdp_plugin.fsdp_version == 2:
+                        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+                        optim_state = get_optimizer_state_dict(model, _unwrap_optimizer(optimizer), options=sd_options)
+                    else:
+                        optim_state = FSDP.optim_state_dict(model, optimizer)
+                    optim_state = {"optimizer": optim_state}
+                    dist_cp.load(
+                        state_dict=optim_state,
+                        storage_reader=dist_cp.FileSystemReader(ckpt_dir),
+                        planner=DefaultLoadPlanner(),
+                    )
+                    optim_state = optim_state["optimizer"]
                 logger.info(f"Optimizer loaded from {ckpt_dir}")
             else:
                 optimizer_name = f"{OPTIMIZER_NAME}_{optimizer_index}_rank{accelerator.process_index}.bin"
