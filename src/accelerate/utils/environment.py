@@ -139,14 +139,22 @@ def _nvidia_smi():
 
 def get_gpu_info():
     """
-    Gets GPU count and names using `nvidia-smi` instead of torch to not initialize CUDA.
+    Returns GPU names and count using `nvidia-smi` to avoid initializing CUDA.
+    If that query fails on ROCm, uses PyTorch to enumerate visible devices, which may initialize HIP.
 
     Largely based on the `gputil` library.
     """
-    # Returns as list of `n` GPUs and their names
-    output = subprocess.check_output(
-        [_nvidia_smi(), "--query-gpu=count,name", "--format=csv,noheader"], universal_newlines=True
-    )
+    try:
+        output = subprocess.check_output(
+            [_nvidia_smi(), "--query-gpu=count,name", "--format=csv,noheader"], universal_newlines=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        from .imports import is_rocm_available
+
+        if not is_rocm_available():
+            raise
+        count = torch.cuda.device_count()
+        return [torch.cuda.get_device_name(i) for i in range(count)], count
     output = output.strip()
     gpus = output.split(os.linesep)
     # Get names from output
@@ -157,13 +165,17 @@ def get_gpu_info():
 
 def get_driver_version():
     """
-    Returns the driver version
-
-    In the case of multiple GPUs, will return the first.
+    Returns the NVIDIA driver version for the first GPU. If the query fails on a ROCm build,
+    returns the HIP version PyTorch was built with, which can differ from the installed driver version.
     """
-    output = subprocess.check_output(
-        [_nvidia_smi(), "--query-gpu=driver_version", "--format=csv,noheader"], universal_newlines=True
-    )
+    try:
+        output = subprocess.check_output(
+            [_nvidia_smi(), "--query-gpu=driver_version", "--format=csv,noheader"], universal_newlines=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        if torch.version.hip is None:
+            raise
+        return torch.version.hip
     output = output.strip()
     return output.split(os.linesep)[0]
 
@@ -175,6 +187,10 @@ def check_cuda_p2p_ib_support():
 
     Notably uses `nvidia-smi` instead of torch to not initialize CUDA.
     """
+    # The RTX 40 workaround doesn't apply to ROCm. Avoid initializing HIP before launch.
+    if torch.version.hip is not None:
+        return True
+
     try:
         device_names, device_count = get_gpu_info()
         # As new consumer GPUs get released, add them to `unsupported_devices``
