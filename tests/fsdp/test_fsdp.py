@@ -17,6 +17,7 @@ import functools
 import os
 import tempfile
 from contextlib import nullcontext
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 import torch
@@ -633,6 +634,30 @@ class FSDPPluginIntegration(AccelerateTestCase):
             fsdp_plugin = FullyShardedDataParallelPlugin()
             assert fsdp_plugin.cpu_ram_efficient_loading is False
             assert os.environ.get("FSDP_CPU_RAM_EFFICIENT_LOADING") == "False"
+
+    def test_load_sharded_optimizer_into_fresh_optimizer(self):
+        env = self.fsdp_envs[self.current_fsdp_version].copy()
+        env["FSDP_STATE_DICT_TYPE"] = "SHARDED_STATE_DICT"
+        with patch_environment(**env):
+            accelerator = Accelerator()
+            model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+            if self.current_fsdp_version == 1:
+                model = accelerator.prepare(model)
+            model, optimizer = accelerator.prepare(model, torch.optim.AdamW(model.parameters(), lr=0.01))
+            accelerator.backward(model(torch.ones(2, 8, device=accelerator.device)).sum())
+            optimizer.step()
+            optimizer.zero_grad()
+            expected = deepcopy(optimizer.state_dict())
+            assert expected["state"]
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                plugin = accelerator.state.fsdp_plugin
+                save_fsdp_optimizer(plugin, accelerator, optimizer, model, tmp_dir)
+                fresh_optimizer = accelerator.prepare_optimizer(torch.optim.AdamW(model.parameters()))
+                assert not fresh_optimizer.state
+                load_fsdp_optimizer(plugin, accelerator, fresh_optimizer, model, tmp_dir)
+
+            torch.testing.assert_close(fresh_optimizer.state_dict(), expected, rtol=0, atol=0)
 
     def test_ignored_modules_regex(self):
         # Check that FSDP's ignored_modules can be a string, in which case it is treated as a regex

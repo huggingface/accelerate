@@ -413,37 +413,52 @@ def load_fsdp_optimizer(
                 logger.info(f"Loading Optimizer state from {input_optimizer_file}")
                 optim_state = torch.load(input_optimizer_file, weights_only=True)
                 logger.info(f"Optimizer state loaded from {input_optimizer_file}")
-        else:
-            if use_dcp:
-                import torch.distributed.checkpoint as dist_cp
-                from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+        elif use_dcp:
+            import torch.distributed.checkpoint as dist_cp
+            from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 
-                ckpt_dir = (
-                    Path(input_dir) / f"{OPTIMIZER_NAME}_{optimizer_index}"
-                    if Path(input_dir).name != f"{OPTIMIZER_NAME}_{optimizer_index}"
-                    else Path(input_dir)
-                )
-                logger.info(f"Loading Optimizer from {ckpt_dir}")
-                if fsdp_plugin.fsdp_version == 2:
-                    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+            ckpt_dir = (
+                Path(input_dir) / f"{OPTIMIZER_NAME}_{optimizer_index}"
+                if Path(input_dir).name != f"{OPTIMIZER_NAME}_{optimizer_index}"
+                else Path(input_dir)
+            )
+            logger.info(f"Loading Optimizer from {ckpt_dir}")
+            if fsdp_plugin.fsdp_version == 1:
+                if fsdp_plugin.state_dict_type == StateDictType.SHARDED_STATE_DICT:
+                    from torch.distributed.checkpoint.optimizer import load_sharded_optimizer_state_dict
 
-                    optim_state = get_optimizer_state_dict(model, _unwrap_optimizer(optimizer), options=sd_options)
+                    # A fresh FSDP1 optimizer has no moment tensors for DCP to load in place.
+                    optim_state = load_sharded_optimizer_state_dict(
+                        model_state_dict=_get_model_state_dict(model, adapter_only=adapter_only),
+                        optimizer_key="optimizer",
+                        storage_reader=dist_cp.FileSystemReader(ckpt_dir),
+                    )
                 else:
-                    optim_state = FSDP.optim_state_dict(model, optimizer)
-                optim_state = {"optimizer": optim_state}
+                    optim_state = {"optimizer": FSDP.optim_state_dict(model, optimizer)}
+                    dist_cp.load(
+                        state_dict=optim_state,
+                        storage_reader=dist_cp.FileSystemReader(ckpt_dir),
+                        planner=DefaultLoadPlanner(),
+                    )
+            else:
+                from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+                optim_state = {
+                    "optimizer": get_optimizer_state_dict(model, _unwrap_optimizer(optimizer), options=sd_options)
+                }
                 dist_cp.load(
                     state_dict=optim_state,
                     storage_reader=dist_cp.FileSystemReader(ckpt_dir),
                     planner=DefaultLoadPlanner(),
                 )
-                optim_state = optim_state["optimizer"]
-                logger.info(f"Optimizer loaded from {ckpt_dir}")
-            else:
-                optimizer_name = f"{OPTIMIZER_NAME}_{optimizer_index}_rank{accelerator.process_index}.bin"
-                input_optimizer_file = os.path.join(input_dir, optimizer_name)
-                logger.info(f"Loading Optimizer from {input_optimizer_file}")
-                optim_state = torch.load(input_optimizer_file, weights_only=True)
-                logger.info(f"Optimizer loaded from {input_optimizer_file}")
+            optim_state = optim_state["optimizer"]
+            logger.info(f"Optimizer loaded from {ckpt_dir}")
+        else:
+            optimizer_name = f"{OPTIMIZER_NAME}_{optimizer_index}_rank{accelerator.process_index}.bin"
+            input_optimizer_file = os.path.join(input_dir, optimizer_name)
+            logger.info(f"Loading Optimizer from {input_optimizer_file}")
+            optim_state = torch.load(input_optimizer_file, weights_only=True)
+            logger.info(f"Optimizer loaded from {input_optimizer_file}")
 
         if fsdp_plugin.fsdp_version == 1:
             flattened_osd = FSDP.optim_state_dict_to_load(model=model, optim=optimizer, optim_state_dict=optim_state)
