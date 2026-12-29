@@ -160,7 +160,7 @@ class OffloadedWeightsLoader(Mapping):
         self.state_dict = {} if state_dict is None else state_dict
         self.save_folder = save_folder
         if index is None and save_folder is not None:
-            with open(os.path.join(save_folder, "index.json")) as f:
+            with open(os.path.join(save_folder, "index.json"), encoding="utf-8") as f:
                 index = json.load(f)
         self.index = {} if index is None else index
         self.all_keys = list(self.state_dict.keys())
