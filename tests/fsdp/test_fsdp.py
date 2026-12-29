@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import torch
 from parameterized import parameterized
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel, AutoModelForCausalLM
 
 from accelerate.accelerator import Accelerator
 from accelerate.optimizer import AcceleratedOptimizer
@@ -718,6 +718,22 @@ class FSDP2PluginIntegration(FSDPPluginIntegration):
             assert [name for name, _ in model.named_parameters()] == names
             accelerator.backward(model(torch.ones(1, 4, device=accelerator.device)).sum())
             optimizer.step()
+
+    def test_cpu_ram_efficient_loading_keeps_tied_and_separate_weights(self):
+        """Tied weights stay tied, and a separate `lm_head` stays separate even if the config says it is tied."""
+        env = self.fsdp_envs[2].copy()
+        env["FSDP_CPU_RAM_EFFICIENT_LOADING"] = "true"
+        config = AutoConfig.from_pretrained(LLAMA_TESTING, tie_word_embeddings=True)
+        for tied in [True, False]:
+            with self.subTest(tied=tied), patch_environment(**env):
+                accelerator = Accelerator()
+                model = AutoModelForCausalLM.from_config(config)
+                if not tied:
+                    model.lm_head.weight = torch.nn.Parameter(torch.randn_like(model.lm_head.weight))
+                lm_head = model.lm_head.weight.detach().clone()
+                model, _ = accelerator.prepare(model, torch.optim.SGD(model.parameters(), lr=0.1))
+                assert (model.lm_head.weight is model.model.embed_tokens.weight) == tied
+                assert torch.equal(model.lm_head.weight.full_tensor().cpu(), lm_head)
 
     def test_param_mapping_error_handling(self):
         """Test FSDP2's defensive error handling for parameter mapping failures in tied/non-tied cases."""
