@@ -708,6 +708,8 @@ def _attach_layerwise_casting_hooks(
     non_blocking: bool = False,
     _prefix: str = "",
 ):
+    if isinstance(skip_modules_pattern, str):
+        skip_modules_pattern = (skip_modules_pattern,)
     should_skip = (skip_modules_classes is not None and isinstance(module, skip_modules_classes)) or (
         skip_modules_pattern is not None and any(re.search(pattern, _prefix) for pattern in skip_modules_pattern)
     )
