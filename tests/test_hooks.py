@@ -455,6 +455,7 @@ class HooksModelTester(unittest.TestCase):
             (torch.float16, torch.float32),
             (torch.float8_e4m3fn, torch.float32),
             (torch.float8_e4m3fn, torch.float32, ["batchnorm"]),
+            (torch.float8_e4m3fn, torch.float32, "linear2"),
         ]
     )
     def test_layerwise_upcasting_inference(self, storage_dtype, compute_dtype, skip_modules_pattern=None):
@@ -469,7 +470,9 @@ class HooksModelTester(unittest.TestCase):
             compute_dtype=compute_dtype,
             skip_modules_pattern=skip_modules_pattern,
         )
-        patterns_to_check = skip_modules_pattern if skip_modules_pattern else None
+        patterns_to_check = (
+            (skip_modules_pattern,) if isinstance(skip_modules_pattern, str) else skip_modules_pattern or None
+        )
         self.check_dtype_for_layerwise_upcasting(test_model, storage_dtype, loading_dtype, patterns_to_check)
 
         with torch.no_grad():
