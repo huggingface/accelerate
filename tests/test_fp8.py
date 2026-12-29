@@ -19,6 +19,8 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -38,9 +40,12 @@ from accelerate.test_utils.testing import require_deepspeed, run_command
 from accelerate.utils import (
     AORecipeKwargs,
     TERecipeKwargs,
+    check_cuda_fp8_capability,
     has_ao_layers,
     has_transformer_engine_layers,
+    patch_environment,
 )
+from accelerate.utils.dataclasses import FP8BackendType
 
 
 def can_convert_te_model(from_config=False):
@@ -315,6 +320,157 @@ class TestTorchAOModuleFilter(unittest.TestCase):
         assert not isinstance(model.embed_proj, Float8Linear)
         assert not isinstance(model.lm_head, Float8Linear)
         assert isinstance(model.block[0], Float8Linear)
+
+
+class TestFP8CapabilityAndFallback(unittest.TestCase):
+    def setUp(self):
+        AcceleratorState._reset_state(True)
+        check_cuda_fp8_capability.cache_clear()
+
+    def tearDown(self):
+        AcceleratorState._reset_state(True)
+        check_cuda_fp8_capability.cache_clear()
+
+    def test_check_cuda_fp8_capability_rocm(self):
+        cases = [
+            # Unsupported architectures
+            ("6.4", "gfx1030", False),
+            ("10.4.0a20261228", "gfx1030:xnack-", False),
+            ("6.4", "gfx1100", False),
+            ("6.4", "gfx1100:xnack-", False),
+            ("6.4", "gfx90a:sramecc+:xnack-", False),
+            ("6.4", "", False),
+            # gfx942 (no ROCm minimum version gate)
+            ("6.2.41133-dd7f95766", "gfx942", True),
+            ("6.4", "gfx942:sramecc+:xnack-", True),
+            ("unknown", "gfx942", True),
+            # gfx1200 / gfx1201 (ROCm >= 6.3)
+            ("6.2.41133-dd7f95766", "gfx1200", False),
+            ("6.2.41133-dd7f95766", "gfx1201", False),
+            ("6.3.42131-fa1d09cbd", "gfx1200", True),
+            ("6.3.42131-fa1d09cbd", "gfx1201:xnack-", True),
+            # gfx950 (ROCm >= 6.5)
+            ("6.4", "gfx950", False),
+            ("6.5.0", "gfx950:sramecc+", True),
+            # gfx1250 / gfx1250-strict (ROCm >= 7.14)
+            ("7.13.0", "gfx1250", False),
+            ("7.14.0-abc123", "gfx1250", True),
+            ("7.14.0", "gfx1250-strict:xnack-", True),
+            # gfx1170 / gfx1171 (ROCm >= 10.3)
+            ("10.2.0", "gfx1170", False),
+            ("10.3.0", "gfx1170", True),
+            ("10.4.0a20261228", "gfx1171:xnack-", True),
+        ]
+        for hip_version, arch, expected in cases:
+            check_cuda_fp8_capability.cache_clear()
+            with (
+                patch("torch.version.hip", hip_version),
+                patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(gcnArchName=arch)),
+                patch(
+                    "subprocess.check_output", side_effect=AssertionError("nvidia-smi should not be called on ROCm")
+                ),
+            ):
+                assert check_cuda_fp8_capability() is expected, (
+                    f"Failed for ROCm version {hip_version!r} and arch {arch!r}"
+                )
+
+    def test_check_cuda_fp8_capability_nvidia(self):
+        cases = [
+            ((8, 0), False),
+            ((8, 6), False),
+            ((8, 9), True),
+            ((9, 0), True),
+            ((12, 0), True),
+        ]
+        for capability, expected in cases:
+            check_cuda_fp8_capability.cache_clear()
+            with (
+                patch("torch.version.hip", None),
+                patch("subprocess.check_output", side_effect=FileNotFoundError),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+            ):
+                assert check_cuda_fp8_capability() is expected, f"Failed for NVIDIA capability {capability}"
+
+            check_cuda_fp8_capability.cache_clear()
+            smi_output = f"{capability[0]}.{capability[1]}\n"
+            with (
+                patch("torch.version.hip", None),
+                patch("subprocess.check_output", return_value=smi_output),
+            ):
+                assert check_cuda_fp8_capability() is expected, f"Failed for nvidia-smi output {smi_output!r}"
+
+    def test_fp8_fallback_disables_fp8_on_unsupported_gpu(self):
+        with (
+            patch("accelerate.state.is_fp8_available", return_value=True),
+            patch("accelerate.accelerator.is_torchao_available", return_value=True),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.version.hip", None),
+            patch("subprocess.check_output", side_effect=FileNotFoundError),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+        ):
+            accelerator = Accelerator(mixed_precision="fp8", cpu=True)
+            assert accelerator.state.mixed_precision == "fp16"
+            assert accelerator.fp8_enabled is False
+            assert accelerator.has_fp8_handler is False
+            assert accelerator.fp8_backend == FP8BackendType.NO
+            assert accelerator.ao_recipe_handler is None
+            assert accelerator.te_recipe_handler is None
+
+    def test_fp8_fallback_on_unsupported_rocm_gpu(self):
+        with (
+            patch("accelerate.state.is_fp8_available", return_value=True),
+            patch("accelerate.accelerator.is_torchao_available", return_value=True),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.version.hip", "6.4"),
+            patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(gcnArchName="gfx1030")),
+        ):
+            accelerator = Accelerator(mixed_precision="fp8", cpu=True)
+            assert accelerator.state.mixed_precision == "fp16"
+            assert accelerator.fp8_enabled is False
+            assert accelerator.has_fp8_handler is False
+            assert accelerator.fp8_backend == FP8BackendType.NO
+
+    def test_fp8_fallback_clears_explicit_handler_and_env_backend(self):
+        with (
+            patch_environment(ACCELERATE_FP8_BACKEND="AO"),
+            patch("accelerate.state.is_fp8_available", return_value=True),
+            patch("accelerate.accelerator.is_torchao_available", return_value=True),
+            patch("accelerate.utils.dataclasses.is_torchao_available", return_value=True),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.version.hip", None),
+            patch("subprocess.check_output", side_effect=FileNotFoundError),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+        ):
+            handler = AORecipeKwargs(config=object())
+            accelerator = Accelerator(mixed_precision="fp8", kwargs_handlers=[handler], cpu=True)
+            assert accelerator.state.mixed_precision == "fp16"
+            assert accelerator.fp8_enabled is False
+            assert accelerator.has_fp8_handler is False
+            assert accelerator.fp8_backend == FP8BackendType.NO
+            assert accelerator.ao_recipe_handler is None
+
+    def test_fp8_handler_without_fp8_mixed_precision_still_raises(self):
+        with (
+            patch("accelerate.utils.dataclasses.is_torchao_available", return_value=True),
+            self.assertRaisesRegex(ValueError, "Passing in an FP8 configuration requires setting"),
+        ):
+            Accelerator(mixed_precision="no", kwargs_handlers=[AORecipeKwargs(config=object())], cpu=True)
+
+    def test_fp8_enabled_on_supported_rocm_gpu(self):
+        with (
+            patch("accelerate.state.is_fp8_available", return_value=True),
+            patch("accelerate.accelerator.is_torchao_available", return_value=False),
+            patch("accelerate.accelerator.is_transformer_engine_available", return_value=True),
+            patch("accelerate.utils.dataclasses.is_transformer_engine_available", return_value=True),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.version.hip", "6.4"),
+            patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(gcnArchName="gfx942:sramecc+")),
+        ):
+            accelerator = Accelerator(mixed_precision="fp8", cpu=True)
+            assert accelerator.state.mixed_precision == "fp8"
+            assert accelerator.fp8_enabled is True
+            assert accelerator.has_fp8_handler is True
+            assert accelerator.fp8_backend == FP8BackendType.TE
 
 
 if __name__ == "__main__":

@@ -894,11 +894,20 @@ class AcceleratorState:
                         "Using `fp8` precision requires `transformer_engine` or `torchao` to be installed."
                     )
                 elif torch.cuda.is_available() and not check_cuda_fp8_capability():
-                    logger.warning(
-                        f"The current device has compute capability of {torch.cuda.get_device_capability()} which is "
-                        "insufficient for FP8 mixed precision training (requires a GPU Hopper/Ada Lovelace "
-                        "or higher, compute capability of 8.9 or higher). Will use FP16 instead."
-                    )
+                    if torch.version.hip is not None:
+                        arch = (getattr(torch.cuda.get_device_properties(), "gcnArchName", None) or "unknown").split(
+                            ":"
+                        )[0]
+                        logger.warning(
+                            f"The current ROCm device ({arch}) does not support FP8 mixed precision training "
+                            "(requires gfx942, gfx950, gfx1200, or gfx1201). Will use FP16 instead."
+                        )
+                    else:
+                        logger.warning(
+                            f"The current device has compute capability of {torch.cuda.get_device_capability()} which is "
+                            "insufficient for FP8 mixed precision training (requires a GPU Hopper/Ada Lovelace "
+                            "or higher, compute capability of 8.9 or higher). Will use FP16 instead."
+                        )
                     mixed_precision = "fp16"
                 elif is_habana_gaudi1():
                     logger.warning(

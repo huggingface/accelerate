@@ -453,7 +453,7 @@ class Accelerator:
             self.state.device_mesh = self.parallelism_config.get_device_mesh(self.device.type)
             self.parallelism_config._validate_accelerator(self)
 
-        self.fp8_enabled = self.state.mixed_precision == "fp8" or mixed_precision == "fp8"
+        self.fp8_enabled = self.state.mixed_precision == "fp8"
         # Check for automatic FP8 recipe creation
         if self.fp8_enabled and not self.has_fp8_handler:
             if self.fp8_backend == FP8BackendType.AO:
@@ -478,14 +478,21 @@ class Accelerator:
         self.delayed_fp8_autocast = False
         if self.has_fp8_handler:
             # We already check if FP8 is available during `self.state`
-            if not self.fp8_enabled and (
-                self.distributed_type not in (DistributedType.FSDP, DistributedType.DEEPSPEED)
-            ):
-                raise ValueError("Passing in an FP8 configuration requires setting `mixed_precision='fp8'`.")
-            self.delayed_fp8_autocast = self.fp8_backend == "TE" and self.distributed_type in (
-                DistributedType.MULTI_GPU,
-                DistributedType.FSDP,
-            )
+            if not self.fp8_enabled:
+                requested_fp8 = mixed_precision == "fp8" or (
+                    mixed_precision is None and parse_choice_from_env("ACCELERATE_MIXED_PRECISION", "no") == "fp8"
+                )
+                if requested_fp8:
+                    self.has_fp8_handler = False
+                    self.ao_recipe_handler = None
+                    self.te_recipe_handler = None
+                elif self.distributed_type not in (DistributedType.FSDP, DistributedType.DEEPSPEED):
+                    raise ValueError("Passing in an FP8 configuration requires setting `mixed_precision='fp8'`.")
+            if self.has_fp8_handler:
+                self.delayed_fp8_autocast = self.fp8_backend == "TE" and self.distributed_type in (
+                    DistributedType.MULTI_GPU,
+                    DistributedType.FSDP,
+                )
 
         # TODO: S1ro - this is probably gonna be a problem with other fp8 backends too
         if (
@@ -4325,6 +4332,8 @@ class Accelerator:
     @property
     def fp8_backend(self) -> FP8BackendType:
         "Returns the configured backend for training in FP8"
+        if not self.fp8_enabled:
+            return FP8BackendType.NO
         if self.has_fp8_handler:
             if self.ao_recipe_handler is not None:
                 return FP8BackendType.AO

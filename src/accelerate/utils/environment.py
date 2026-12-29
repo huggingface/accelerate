@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import platform
+import re
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -212,6 +213,28 @@ def check_cuda_p2p_ib_support():
     return True
 
 
+# Minimum (major, minor) ROCm version per architecture for `torch._scaled_mm`,
+# matching `scaled_mm_arch_allowed` in PyTorch's
+# `aten/src/ATen/native/cuda/ScaledBlasDeviceUtils.cpp`.
+_ROCM_FP8_MIN_VERSIONS: dict[str, tuple[int, int]] = {
+    "gfx942": (0, 0),
+    "gfx1200": (6, 3),
+    "gfx1201": (6, 3),
+    "gfx950": (6, 5),
+    "gfx1250": (7, 14),
+    "gfx1250-strict": (7, 14),
+    "gfx1170": (10, 3),
+    "gfx1171": (10, 3),
+}
+
+
+def _parse_rocm_version(hip_version: str) -> tuple[int, int]:
+    match = re.match(r"^(\d+)\.(\d+)", hip_version)
+    if match is None:
+        return (0, 0)
+    return int(match.group(1)), int(match.group(2))
+
+
 @lru_cache
 def check_cuda_fp8_capability():
     """
@@ -219,6 +242,11 @@ def check_cuda_fp8_capability():
 
     Notably might initialize `torch.cuda` to check.
     """
+    if torch.version.hip is not None:
+        gcn_arch_name = getattr(torch.cuda.get_device_properties(), "gcnArchName", None) or ""
+        arch = gcn_arch_name.split(":")[0]
+        min_version = _ROCM_FP8_MIN_VERSIONS.get(arch)
+        return min_version is not None and _parse_rocm_version(torch.version.hip) >= min_version
 
     try:
         # try to get the compute capability from nvidia-smi
