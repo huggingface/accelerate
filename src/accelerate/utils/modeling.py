@@ -1222,6 +1222,10 @@ def fallback_allocate(
             [[p for p in tied_group if name + "." not in p + "."] for tied_group in tied_param_groups], []
         )
 
+        # Skip candidates whose tied partner is no longer in `modules_to_search` (e.g. already popped by caller)
+        if any(not any(tp == n or tp.startswith(n + ".") for n, _ in modules_to_search) for tp in tied_params):
+            continue
+
         module_size_with_ties, _, _ = get_module_size_with_ties(
             tied_params, module_sizes[name], module_sizes, modules_to_search
         )

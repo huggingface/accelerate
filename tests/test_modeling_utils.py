@@ -988,6 +988,22 @@ class ModelingUtilsTester(unittest.TestCase):
         expected_device_map = {"": 0}
         assert device_map == expected_device_map
 
+        # Tied pair overflowing device 0 must not crash in fallback_allocate and must stay on the same device
+        class OverflowTiedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = nn.Linear(4, 4)
+                self.b = nn.Linear(4, 4)
+                self.c = nn.Linear(2, 2)
+                self.d = nn.Linear(4, 4)
+                self.b.weight = self.a.weight
+
+        overflow_model = OverflowTiedModel()
+        device_map = infer_auto_device_map(
+            overflow_model, max_memory={0: 160, "cpu": 1000}, fallback_allocation=True
+        )
+        assert device_map == {"c": 0, "a": "cpu", "b": "cpu", "d": "cpu"}
+
     def test_infer_auto_device_map_with_fallback_allocation_and_buffers(self):
         # Create a model with buffers
         model = nn.Sequential(
