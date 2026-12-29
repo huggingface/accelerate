@@ -219,6 +219,16 @@ def check_cuda_fp8_capability():
 
     Notably might initialize `torch.cuda` to check.
     """
+    if torch.version.hip is not None:
+        # On ROCm, `torch.cuda.get_device_capability()` returns the gfx version (e.g. (10, 3) for RDNA2),
+        # which is not comparable to NVIDIA compute capabilities. Check `gcnArchName` against the
+        # architectures supported by `torch._scaled_mm` (see issue #4694).
+        supported_rocm_fp8_archs = {"gfx942", "gfx950", "gfx1200", "gfx1201"}
+        try:
+            gcn_arch_name = getattr(torch.cuda.get_device_properties(), "gcnArchName", None) or ""
+            return gcn_arch_name.split(":")[0] in supported_rocm_fp8_archs
+        except Exception:
+            return False
 
     try:
         # try to get the compute capability from nvidia-smi
