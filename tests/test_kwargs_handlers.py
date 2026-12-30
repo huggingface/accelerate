@@ -14,6 +14,8 @@
 
 import inspect
 import os
+import sys
+import unittest
 from dataclasses import dataclass
 
 import torch
@@ -79,6 +81,11 @@ class KwargsHandlerTester(AccelerateTestCase):
     def test_ddp_kwargs(self):
         cmd = DEFAULT_LAUNCH_COMMAND + [inspect.getfile(self.__class__)]
         execute_subprocess_async(cmd)
+
+    @unittest.skipUnless(torch.distributed.is_available() and torch.distributed.is_gloo_available(), "requires Gloo")
+    def test_ddp_delayed_all_reduce(self):
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2", __file__]
+        execute_subprocess_async(cmd + ["--delayed-all-reduce"])
 
     @require_fp16
     @require_non_cpu
@@ -202,5 +209,33 @@ def main():
         raise ValueError(error_msg)
 
 
+def check_ddp_delayed_all_reduce():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(1)
+
+    hook = model[0].weight
+    delayed = model[1].weight
+    handler = DistributedDataParallelKwargs(
+        delay_all_reduce_named_params=[("1.weight", delayed)], param_to_hook_all_reduce=hook
+    )
+    kwargs = handler.to_kwargs()
+    assert kwargs["param_to_hook_all_reduce"] is hook
+    assert kwargs["delay_all_reduce_named_params"][0][1] is delayed
+
+    accelerator = Accelerator(cpu=True, kwargs_handlers=[handler])
+    try:
+        model = accelerator.prepare(model)
+        inputs = torch.full((1, 2), float(1 + 2 * accelerator.process_index))
+        accelerator.backward(model(inputs).sum())
+        torch.testing.assert_close(delayed.grad, torch.full_like(delayed, 4.0))
+    finally:
+        accelerator.end_training()
+
+
 if __name__ == "__main__":
-    main()
+    if "--delayed-all-reduce" in sys.argv:
+        check_ddp_delayed_all_reduce()
+    else:
+        main()

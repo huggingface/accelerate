@@ -150,6 +150,11 @@ class DistributedDataParallelKwargs(KwargsHandler):
     [wrapper](https://pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) for more
     information on each argument.
 
+    `delay_all_reduce_named_params` lists `(name, parameter)` pairs whose gradient reduction is delayed until
+    `param_to_hook_all_reduce`'s gradient is ready. Set both options together. Move the model to its training device
+    before obtaining these parameters so they are the same objects used by DDP. The delayed hook runs even inside
+    DDP's `no_sync()`, so synchronize on each backward pass when accumulating gradients with these options.
+
     Example:
 
     ```python
@@ -176,9 +181,15 @@ class DistributedDataParallelKwargs(KwargsHandler):
         DDPCommunicationHookType.BF16,
     ] = DDPCommunicationHookType.NO
     comm_state_option: dict = field(default_factory=dict)
+    delay_all_reduce_named_params: Optional[list[tuple[str, torch.nn.Parameter]]] = None
+    param_to_hook_all_reduce: Optional[torch.nn.Parameter] = None
 
     def to_dict(self, ignore_keys=("comm_hook", "comm_wrapper", "comm_state_option")):
-        return {k: v for k, v in super().to_dict().items() if k not in ignore_keys}
+        kwargs = {key: value for key, value in vars(self).items() if key not in ignore_keys}
+        # DDP registers hooks and gradient buffers on the model's original parameters.
+        memo = {id(parameter): parameter for _, parameter in self.delay_all_reduce_named_params or ()}
+        memo[id(self.param_to_hook_all_reduce)] = self.param_to_hook_all_reduce
+        return copy.deepcopy(kwargs, memo)
 
     def register_comm_hook(self, model):
         from torch.distributed.algorithms.ddp_comm_hooks import (
