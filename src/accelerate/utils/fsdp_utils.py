@@ -29,8 +29,8 @@ import torch
 from ..logging import get_logger
 from .constants import FSDP_MODEL_NAME, OPTIMIZER_NAME, SAFE_WEIGHTS_NAME, WEIGHTS_NAME
 from .dataclasses import get_module_class_from_name
-from .imports import is_peft_available
-from .modeling import get_non_persistent_buffers, is_peft_model
+from .modeling import find_tied_parameters, get_non_persistent_buffers, is_peft_model
+from .operations import broadcast_object_list
 from .other import get_module_children_bottom_up, is_compiled_module, save
 from .versions import is_torch_version
 
@@ -753,31 +753,13 @@ def _find_final_norm(model: torch.nn.Module) -> torch.nn.Module | None:
     return final_norm
 
 
-def _retie_weights_with_peft(model):
-    """Tie model weights through PEFT tuner layers without replacing the adapters."""
-    if not hasattr(model, "tie_weights"):
-        return
-    # Both PeftModel and models with adapters injected in place expose peft_config.
-    if not hasattr(model, "peft_config") or not is_peft_available():
-        model.tie_weights()
-        return
-
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
-    # Transformers assigns directly to the target module's weight. PEFT tuner
-    # layers expose that weight as a property, so temporarily expose their base
-    # layers to tie_weights and restore the original wrappers even on failure.
-    wrappers = []
-    try:
-        for parent in list(model.modules()):
-            for name, child in list(parent._modules.items()):
-                if isinstance(child, BaseTunerLayer):
-                    wrappers.append((parent, name, child))
-                    parent._modules[name] = child.get_base_layer()
-        model.tie_weights()
-    finally:
-        for parent, name, child in reversed(wrappers):
-            parent._modules[name] = child
+def _retie_parameters(model: torch.nn.Module, tied_params: list[list[str]]):
+    """Like `retie_parameters`, but also ties parameters on the `meta` device."""
+    for first_name, *other_names in tied_params:
+        param = model.get_parameter(first_name)
+        for name in other_names:
+            module_name, _, param_name = name.rpartition(".")
+            setattr(model.get_submodule(module_name), param_name, param)
 
 
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
@@ -833,6 +815,8 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         original_non_persistent_buffers = copy.deepcopy(
             {k: v for k, v in model.named_buffers() if k in non_persistent_buffer_fqns}
         )
+        # Only the main process is sure to hold the real weights, so it decides which parameters are tied
+        tied_params = broadcast_object_list([find_tied_parameters(model)])[0]
         # Non-main ranks only need the shapes: their weights are replaced by the main process' in
         # `fsdp2_load_full_state_dict`. Moving them to `meta` before the upcast below avoids writing a full fp32 copy of
         # every trainable parameter into host memory on every rank.
@@ -868,8 +852,8 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         # Keep ignored modules on meta until their checkpoint tensors are loaded.
         ignored_modules_device = None
         # We need to re-tie the weights, not exactly sure why, but if we don't do this, reference to `lm_head/embed_tokens` stay hanging -> more VRAM usage
-        # We assume `transformers` models have a `tie_weights` method if they support it
-        _retie_weights_with_peft(model)
+        # Restore only the original ties: the config can say `lm_head` is tied when it is not
+        _retie_parameters(model, tied_params)
 
     # Collect after moving to meta and tying weights, which can replace the parameter objects.
     # `ignored_params` is only supported in torch >= 2.7.0.
@@ -983,7 +967,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         # Needs to be called both here and above
         # removing this call makes the have slightly different loss
         # removing the call above leads to extra memory usage as explained in the comment above
-        _retie_weights_with_peft(model)
+        _retie_parameters(model, tied_params)
 
     return model
 
