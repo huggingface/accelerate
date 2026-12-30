@@ -815,9 +815,8 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         original_non_persistent_buffers = copy.deepcopy(
             {k: v for k, v in model.named_buffers() if k in non_persistent_buffer_fqns}
         )
-        # The checkpoint can have a separate lm_head even when the config says it is tied.
-        tied_params = find_tied_parameters(model) if accelerator.is_main_process else None
-        tied_params = broadcast_object_list([tied_params])[0]
+        # Only the main process is sure to hold the real weights, so it decides which parameters are tied
+        tied_params = broadcast_object_list([find_tied_parameters(model)])[0]
         # Non-main ranks only need the shapes: their weights are replaced by the main process' in
         # `fsdp2_load_full_state_dict`. Moving them to `meta` before the upcast below avoids writing a full fp32 copy of
         # every trainable parameter into host memory on every rank.
@@ -852,7 +851,8 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         model = model.to(torch.device("meta"))
         # Keep ignored modules on meta until their checkpoint tensors are loaded.
         ignored_modules_device = None
-        # Moving to meta can break ties. Restore them before choosing which modules to shard together.
+        # We need to re-tie the weights, not exactly sure why, but if we don't do this, reference to `lm_head/embed_tokens` stay hanging -> more VRAM usage
+        # Restore only the original ties: the config can say `lm_head` is tied when it is not
         _retie_parameters(model, tied_params)
 
     # Collect after moving to meta and tying weights, which can replace the parameter objects.
@@ -963,7 +963,10 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
 
             parent_module.register_buffer(local_buffer_name, buffer_tensor, persistent=False)
 
-        # load_state_dict(assign=True) replaces the parameters and breaks their shared identity again.
+        # We need to tie the weights again, as call to `load_full_state_dict` breaks the tie
+        # Needs to be called both here and above
+        # removing this call makes the have slightly different loss
+        # removing the call above leads to extra memory usage as explained in the comment above
         _retie_parameters(model, tied_params)
 
     return model
