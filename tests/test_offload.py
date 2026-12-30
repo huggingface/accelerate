@@ -15,7 +15,9 @@
 import json
 import os
 import unittest
+from functools import partial
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -132,5 +134,7 @@ class OffloadTester(unittest.TestCase):
             with open(index_file, "w", encoding="utf-8") as f:
                 json.dump(index, f, ensure_ascii=False)
 
-            weight_map = OffloadedWeightsLoader(save_folder=tmp_dir)
+            # Simulate a Windows default encoding even on UTF-8 systems.
+            with patch("accelerate.utils.offload.open", partial(open, encoding="cp1252")):
+                weight_map = OffloadedWeightsLoader(save_folder=tmp_dir)
             assert list(weight_map) == ["café.weight"]
