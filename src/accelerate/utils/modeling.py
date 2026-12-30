@@ -1129,6 +1129,23 @@ def _init_infer_auto_device_map(
     )
 
 
+def _is_in_module(param: str, name: str) -> bool:
+    # A split module can leave a parameter itself in the allocation queue.
+    return param == name or param.startswith(name + ".")
+
+
+def _get_tied_params(name: str, tied_parameters: list[list[str]], verbose: bool = False) -> list[str]:
+    """Return parameters outside the module that are tied to a parameter inside it."""
+    tied_params = []
+    for group in tied_parameters:
+        outside = [param for param in group if not _is_in_module(param, name)]
+        if 0 < len(outside) < len(group):
+            if verbose:
+                print(f"  Found the relevant tied param group {group}")
+            tied_params.extend(outside)
+    return tied_params
+
+
 def get_module_size_with_ties(
     tied_params,
     module_size,
@@ -1154,9 +1171,7 @@ def get_module_size_with_ties(
     tied_modules = []
 
     for tied_param in tied_params:
-        tied_module_index = [
-            i for i, (n, _) in enumerate(modules_to_treat) if tied_param == n or tied_param.startswith(n + ".")
-        ][0]
+        tied_module_index = [i for i, (n, _) in enumerate(modules_to_treat) if _is_in_module(tied_param, n)][0]
         tied_module_names.append(modules_to_treat[tied_module_index][0])
         tied_modules.append(modules_to_treat[tied_module_index][1])
 
@@ -1212,30 +1227,19 @@ def fallback_allocate(
     while modules_to_search:
         name, module = modules_to_search.pop(0)
 
-        tied_param_groups = [
-            tied_group
-            for tied_group in tied_parameters
-            if any(name + "." in k + "." for k in tied_group) and not all(name + "." in k + "." for k in tied_group)
-        ]
+        tied_params = _get_tied_params(name, tied_parameters)
 
-        tied_params = sum(
-            [[p for p in tied_group if name + "." not in p + "."] for tied_group in tied_param_groups], []
-        )
+        # A tied partner may have been popped already. Untied children can still fit.
+        ties_available = all(any(_is_in_module(param, n) for n, _ in modules_to_search) for param in tied_params)
+        if ties_available:
+            module_size_with_ties, _, _ = get_module_size_with_ties(
+                tied_params, module_sizes[name], module_sizes, modules_to_search
+            )
+            if module_size_with_ties <= size_limit:
+                module_found = True
+                break
 
-        # Skip candidates whose tied partner is no longer in `modules_to_search` (e.g. already popped by caller)
-        if any(not any(tp == n or tp.startswith(n + ".") for n, _ in modules_to_search) for tp in tied_params):
-            continue
-
-        module_size_with_ties, _, _ = get_module_size_with_ties(
-            tied_params, module_sizes[name], module_sizes, modules_to_search
-        )
-
-        # If the module fits in the size limit, we found it.
-        if module_size_with_ties <= size_limit:
-            module_found = True
-            break
-
-        # The module is too big, we need to split it if possible.
+        # We can't allocate the whole module, so try splitting it.
         modules_children = (
             []
             if isinstance(module, nn.Parameter) or isinstance(module, torch.Tensor)
@@ -1369,24 +1373,7 @@ def infer_auto_device_map(
         # Assess size needed
         module_size = module_sizes[name]
 
-        # We keep relevant tied parameters only: one of the tied parameters in the group is inside the current module
-        # and the other is not.
-        # Note: If we are currently processing the name `compute.weight`, an other parameter named
-        # e.g. `compute.weight_submodule.parameter`
-        # needs to be considered outside the current module, hence the check with additional dots.
-        tied_param_groups = [
-            tied_group
-            for tied_group in tied_parameters
-            if any(name + "." in k + "." for k in tied_group) and not all(name + "." in k + "." for k in tied_group)
-        ]
-
-        if verbose and len(tied_param_groups) > 0:
-            print(f"  Found the relevant tied param groups {tied_param_groups}")
-
-        # Then we keep track of all the parameters that are tied to the current module, but not in the current module
-        tied_params = sum(
-            [[p for p in tied_group if name + "." not in p + "."] for tied_group in tied_param_groups], []
-        )
+        tied_params = _get_tied_params(name, tied_parameters, verbose=verbose)
 
         if verbose and len(tied_params) > 0:
             print(f"  So those parameters need to be taken into account {tied_params}")
