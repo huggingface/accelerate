@@ -389,7 +389,8 @@ def wait_for_everyone():
 def clean_state_dict_for_safetensors(state_dict: dict):
     """
     Cleans the state dictionary from a model and removes exact tensor aliases while preserving distinct views of
-    shared storage. Contiguous views that overlap in memory are copied so they can be serialized separately.
+    shared storage. Contiguous views that overlap in memory are copied and views with conjugate or negative bits are
+    materialized so they can be serialized separately.
 
     Args:
         state_dict (`dict`):
@@ -398,7 +399,8 @@ def clean_state_dict_for_safetensors(state_dict: dict):
     ptrs = collections.defaultdict(list)
     # When bnb serialization is used, weights in state dict can be strings
     for name, tensor in state_dict.items():
-        if not isinstance(tensor, str):
+        # Empty tensors can all expose the same null storage pointer, so they are kept even when they share it.
+        if not isinstance(tensor, str) and tensor.numel() > 0:
             ptrs[id_tensor_storage(tensor)].append(name)
 
     # These are all pointers of tensors with shared memory
@@ -409,7 +411,15 @@ def clean_state_dict_for_safetensors(state_dict: dict):
         views = collections.defaultdict(list)
         for name in names:
             tensor = state_dict[name]
-            views[(tensor.storage_offset(), tensor.shape, tensor.stride(), tensor.dtype)].append(name)
+            view_key = (
+                tensor.storage_offset(),
+                tensor.shape,
+                tensor.stride(),
+                tensor.dtype,
+                tensor.is_conj(),
+                tensor.is_neg(),
+            )
+            views[view_key].append(name)
 
         # When not all duplicates have been cleaned, we still remove those keys but put a clear warning.
         # If the link between tensors was done at runtime then `from_pretrained` will not get
@@ -438,7 +448,10 @@ def clean_state_dict_for_safetensors(state_dict: dict):
         logger.warning(
             f"Removed shared tensor {warn_names} while saving. This should be OK, but check by verifying that you don't receive any warning while reloading",
         )
-    state_dict = {k: v.contiguous() if isinstance(v, torch.Tensor) else v for k, v in state_dict.items()}
+    state_dict = {
+        k: v.resolve_conj().resolve_neg().contiguous() if isinstance(v, torch.Tensor) else v
+        for k, v in state_dict.items()
+    }
     return state_dict
 
 

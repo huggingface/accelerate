@@ -430,6 +430,52 @@ class UtilsTester(unittest.TestCase):
         restored.load_state_dict(saved, strict=True)
         assert torch.allclose(restored(inputs), expected)
 
+    def test_save_safetensor_flagged_views(self):
+        value = torch.tensor([1 + 2j, 3 - 4j])
+        model = nn.Module()
+        model.register_buffer("value", value)
+        model.register_buffer("conjugate", value.conj())
+        model.register_buffer("imaginary", value.imag)
+        model.register_buffer("conjugate_imaginary", value.conj().imag)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertNoLogs(level="WARNING"):
+                save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == {"value", "conjugate", "imaginary", "conjugate_imaginary"}
+        assert torch.equal(saved["value"], value)
+        assert torch.equal(saved["conjugate"], value.conj())
+        assert torch.equal(saved["imaginary"], value.imag)
+        assert torch.equal(saved["conjugate_imaginary"], value.conj().imag)
+
+    def test_save_safetensor_single_conjugate_resolves_values(self):
+        value = torch.tensor([1 + 2j, 3 - 4j])
+        model = nn.Module()
+        model.register_buffer("conjugate", value.conj())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert torch.equal(saved["conjugate"], value.conj())
+
+    def test_save_safetensor_keeps_empty_buffers(self):
+        model = nn.Module()
+        model.register_buffer("first", torch.empty(0))
+        model.register_buffer("second", torch.empty(0))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertNoLogs(level="WARNING"):
+                save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == {"first", "second"}
+        assert saved["first"].shape == saved["second"].shape == torch.Size([0])
+
     def test_pad_across_processes(self):
         from torch.nested import nested_tensor
 
