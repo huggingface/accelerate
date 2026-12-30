@@ -762,17 +762,12 @@ def _retie_parameters(model: torch.nn.Module, tied_params: list[list[str]]):
             setattr(model.get_submodule(module_name), param_name, param)
 
 
-def fsdp2_prepare_model(
-    accelerator, model: torch.nn.Module, *, tied_params: list[list[str]] | None = None
-) -> torch.nn.Module:
+def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
     Args:
         accelerator (`Accelerator`): The accelerator instance
         model (`torch.nn.Module`): The model to prepare
-        tied_params (`list[list[str]]`, *optional*):
-            Parameter names tied together, already verified across ranks when preparing an optimizer.
-            Defaults to the ties on the main process.
 
     Returns:
         `torch.nn.Module`: Prepared model
@@ -821,9 +816,8 @@ def fsdp2_prepare_model(
             {k: v for k, v in model.named_buffers() if k in non_persistent_buffer_fqns}
         )
         # The checkpoint can have a separate lm_head even when the config says it is tied.
-        if tied_params is None:
-            tied_params = find_tied_parameters(model) if accelerator.is_main_process else None
-            tied_params = broadcast_object_list([tied_params])[0]
+        tied_params = find_tied_parameters(model) if accelerator.is_main_process else None
+        tied_params = broadcast_object_list([tied_params])[0]
         # Non-main ranks only need the shapes: their weights are replaced by the main process' in
         # `fsdp2_load_full_state_dict`. Moving them to `meta` before the upcast below avoids writing a full fp32 copy of
         # every trainable parameter into host memory on every rank.

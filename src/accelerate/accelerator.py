@@ -1686,11 +1686,9 @@ class Accelerator:
         old_named_params = fsdp2_canonicalize_names(self._get_named_parameters(*tuple(result), drop_refs=True))
 
         optimizers = [obj for obj in result if isinstance(obj, torch.optim.Optimizer)]
-        tied_params = None
-        if optimizers and self.state.fsdp_plugin.cpu_ram_efficient_loading:
+        if optimizers and self.state.fsdp_plugin.cpu_ram_efficient_loading and self.num_processes > 1:
             # Restoring rank 0's ties can leave a newly separate weight out of another rank's optimizer.
-            tied_params = sorted(find_tied_parameters(model))
-            ties_by_rank = gather_object([tied_params])
+            ties_by_rank = gather_object([sorted(find_tied_parameters(model))])
             for rank, ties in enumerate(ties_by_rank):
                 if ties != ties_by_rank[0]:
                     raise ValueError(
@@ -1710,7 +1708,7 @@ class Accelerator:
         self._models.append(model)
 
         # Prepare everything FSDP2 related for the model (except AC)
-        model = fsdp2_prepare_model(self, model, tied_params=tied_params)
+        model = fsdp2_prepare_model(self, model)
 
         # Remove the old model from the list
         if len(self._models) > 1 and (self._models[-2] is self._models[-1]):

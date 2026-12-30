@@ -265,6 +265,7 @@ class FSDP2PrepareModelTest(AccelerateTestCase):
 
         # Rank 0 has a separate head, but rank 1 built its optimizer with a shared weight.
         with (
+            patch.object(Accelerator, "num_processes", 2),
             patch("accelerate.accelerator.gather_object", side_effect=lambda local_ties: [[], *local_ties]),
             self.assertRaisesRegex(ValueError, "tied parameters across ranks.*0.weight.*1.weight"),
         ):
