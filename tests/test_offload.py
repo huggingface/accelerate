@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import unittest
+from functools import partial
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -123,3 +126,15 @@ class OffloadTester(unittest.TestCase):
         state_dict = {"a.1.a": 0, "a.10.a": 1, "a.2.a": 2}
         extracted = extract_submodules_state_dict(state_dict, ["a.1", "a.2"])
         assert extracted == {"a.1.a": 0, "a.2.a": 2}
+
+    def test_offload_weights_loader_reads_utf8_index(self):
+        with TemporaryDirectory() as tmp_dir:
+            index = {"café.weight": {"shape": [1], "dtype": "float32"}}
+            index_file = os.path.join(tmp_dir, "index.json")
+            with open(index_file, "w", encoding="utf-8") as f:
+                json.dump(index, f, ensure_ascii=False)
+
+            # Simulate a Windows default encoding even on UTF-8 systems.
+            with patch("accelerate.utils.offload.open", partial(open, encoding="cp1252")):
+                weight_map = OffloadedWeightsLoader(save_folder=tmp_dir)
+            assert list(weight_map) == ["café.weight"]

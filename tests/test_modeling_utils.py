@@ -18,7 +18,9 @@ import tempfile
 import unittest
 import warnings
 from collections import OrderedDict
+from functools import partial
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -481,6 +483,17 @@ class ModelingUtilsTester(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             self.shard_test_model(model, tmp_dir)
             load_checkpoint_in_model(model, tmp_dir)
+
+    def test_load_checkpoint_in_model_reads_utf8_index(self):
+        model = nn.Linear(1, 1, bias=False)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            torch.save({"weight": torch.ones(1, 1)}, os.path.join(tmp_dir, "café.bin"))
+            with open(os.path.join(tmp_dir, "model.index.json"), "w", encoding="utf-8") as f:
+                json.dump({"weight_map": {"weight": "café.bin"}}, f, ensure_ascii=False)
+
+            with patch("accelerate.utils.modeling.open", partial(open, encoding="cp1252")):
+                load_checkpoint_in_model(model, tmp_dir)
+            assert model.weight.item() == 1.0
 
     @require_non_cpu
     def test_load_checkpoint_in_model_one_gpu(self):
