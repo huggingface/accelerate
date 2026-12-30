@@ -378,6 +378,25 @@ class UtilsTester(unittest.TestCase):
                 assert len(log.records) == 1
                 assert "Removed shared tensor" in log.output[0]
 
+    @require_non_torch_xla
+    def test_save_safetensor_distinct_views_of_shared_storage(self):
+        from safetensors.torch import load_file
+        from torch.nn.utils import parameters_to_vector, vector_to_parameters
+
+        model = nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 2))
+        # Every parameter becomes a distinct, non-overlapping slice of one storage.
+        vector_to_parameters(parameters_to_vector(model.parameters()).detach(), model.parameters())
+        expected = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == set(expected)
+        for name, tensor in expected.items():
+            assert torch.equal(saved[name], tensor)
+
     def test_pad_across_processes(self):
         from torch.nested import nested_tensor
 

@@ -395,10 +395,20 @@ def clean_state_dict_for_safetensors(state_dict: dict):
             The state dictionary from a model
     """
     ptrs = collections.defaultdict(list)
+    storage_ptrs = collections.defaultdict(list)
     # When bnb serialization is used, weights in state dict can be strings
     for name, tensor in state_dict.items():
         if not isinstance(tensor, str):
-            ptrs[id_tensor_storage(tensor)].append(name)
+            storage_id = id_tensor_storage(tensor)
+            storage_ptrs[storage_id].append(name)
+            # Only tensors pointing at exactly the same data are duplicates. Distinct views of one
+            # storage (e.g. slices created by `vector_to_parameters`) hold different values and
+            # must all be kept.
+            try:
+                tensor_id = (storage_id, tensor.storage_offset(), tensor.shape, tensor.stride())
+            except Exception:
+                tensor_id = storage_id
+            ptrs[tensor_id].append(name)
 
     # These are all pointers of tensors with shared memory
     shared_ptrs = {ptr: names for ptr, names in ptrs.items() if len(names) > 1}
@@ -417,8 +427,23 @@ def clean_state_dict_for_safetensors(state_dict: dict):
         logger.warning(
             f"Removed shared tensor {warn_names} while saving. This should be OK, but check by verifying that you don't receive any warning while reloading",
         )
-    state_dict = {k: v.contiguous() if isinstance(v, torch.Tensor) else v for k, v in state_dict.items()}
-    return state_dict
+    # Distinct views kept above still share one storage, which safetensors cannot save, so give
+    # each of them its own storage.
+    shared_storage_names = {
+        name
+        for names in storage_ptrs.values()
+        for name in names
+        if name in state_dict and sum(other in state_dict for other in names) > 1
+    }
+    cleaned_state_dict = {}
+    for name, tensor in state_dict.items():
+        if name in shared_storage_names:
+            cleaned_state_dict[name] = tensor.detach().contiguous().clone()
+        elif isinstance(tensor, torch.Tensor):
+            cleaned_state_dict[name] = tensor.contiguous()
+        else:
+            cleaned_state_dict[name] = tensor
+    return cleaned_state_dict
 
 
 def save(obj, f, save_on_each_node: bool = False, safe_serialization: bool = False):
