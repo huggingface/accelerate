@@ -462,6 +462,15 @@ class DataLoaderAdapter:
         return self.dl_state_dict
 
     def load_state_dict(self, state_dict):
+        saved_batch_size = state_dict.get("_batch_size")
+        batch_size = getattr(self.base_dataloader.batch_sampler, "batch_size", None)
+        unfinished = not state_dict.get("_iterator_finished")
+        if saved_batch_size and saved_batch_size != batch_size and unfinished:
+            logger.warning(
+                f"Resuming with batch size {batch_size}, but the checkpoint was saved with {saved_batch_size}. "
+                "Samples will be skipped or repeated for the rest of this epoch.",
+                main_process_only=False,
+            )
         self.base_dataloader.load_state_dict(state_dict)
 
     @property
@@ -513,6 +522,13 @@ class DataLoaderAdapter:
             self.adjust_state_dict_for_prefetch()
             # Then tag if we are at the end of the dataloader
             self.dl_state_dict["_iterator_finished"] = self.end_of_dataloader
+            # With a custom batch sampler torchdata only counts batches, so keep the batch size to check on resume.
+            # With num_workers > 0 torchdata nests the sampler state one level down.
+            state = self.dl_state_dict.get("_snapshot", {}).get("_main_snapshot", self.dl_state_dict)
+            if not any(
+                "samples_yielded" in (state.get(key) or {}) for key in ("_sampler_iter_state", "_index_sampler_state")
+            ):
+                self.dl_state_dict["_batch_size"] = getattr(self.base_dataloader.batch_sampler, "batch_size", None)
 
 
 class DataLoaderShard(DataLoaderAdapter, DataLoaderStateMixin):
