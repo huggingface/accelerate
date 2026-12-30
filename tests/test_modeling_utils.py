@@ -1067,6 +1067,18 @@ class ModelingUtilsTester(unittest.TestCase):
         max_memory = get_balanced_memory(model, max_memory={0: 200, 2: 200}, low_zero=True)
         assert {0: 36, 2: 200} == max_memory
 
+    def test_get_balanced_memory_low_zero_without_gpu_zero(self):
+        model = ModelForTest()
+        # model has size 236: linear1 64, batchnorm 72, linear2 100
+        max_memory = get_balanced_memory(model, max_memory={1: 300, 2: 300}, low_zero=True)
+        assert {1: 0, 2: 300} == max_memory
+
+        max_memory = get_balanced_memory(model, max_memory={1: 200, 2: 200}, low_zero=True)
+        assert {1: 36, 2: 200} == max_memory
+
+        max_memory = get_balanced_memory(model, max_memory={0: 0, 1: 300, 2: 300}, low_zero=True)
+        assert {0: 0, 1: 0, 2: 300} == max_memory
+
     def test_get_balanced_memory_no_split_module_classes_set(self):
         """Regression test: no_split_module_classes should accept a set without raising TypeError.
 

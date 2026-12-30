@@ -1032,15 +1032,17 @@ def get_balanced_memory(
             device_id for device_id, device_mem in max_memory.items() if isinstance(device_id, int) and device_mem > 0
         )
     )
-    # The last device is left with max_memory just in case the buffer is not enough.
-    for idx in gpus_idx_list[:-1]:
-        max_memory[idx] = min(max_memory[0] if low_zero and idx == 0 else per_gpu, max_memory[idx])
+    if gpus_idx_list:
+        first_gpu = gpus_idx_list[0]
+        # The last device is left with max_memory just in case the buffer is not enough.
+        for idx in gpus_idx_list[:-1]:
+            max_memory[idx] = min(max_memory[first_gpu] if low_zero and idx == first_gpu else per_gpu, max_memory[idx])
 
-    if low_zero:
-        # `num_devices` is a count, not a list of ids, so the other GPUs must be read from `gpus_idx_list`:
-        # their ids are not necessarily `1, ..., num_devices - 1`.
-        min_zero = max(0, module_sizes[""] - sum([max_memory[i] for i in gpus_idx_list[1:]]))
-        max_memory[0] = min(min_zero, max_memory[0])
+        if low_zero:
+            # `num_devices` is a count, not a list of ids, so the other GPUs must be read from `gpus_idx_list`:
+            # their ids are not necessarily `1, ..., num_devices - 1`.
+            min_zero = max(0, module_sizes[""] - sum([max_memory[i] for i in gpus_idx_list[1:]]))
+            max_memory[first_gpu] = min(min_zero, max_memory[first_gpu])
 
     return max_memory
 
