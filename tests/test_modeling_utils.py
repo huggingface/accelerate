@@ -970,23 +970,19 @@ class ModelingUtilsTester(unittest.TestCase):
         assert len(assigned_to_device_0) > 0
 
     def test_infer_auto_device_map_with_fallback_allocation_tied_weights(self):
-        # Create a model with tied weights
-        class TiedWeightsModel(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear1 = nn.Linear(10, 10)
-                self.linear2 = nn.Linear(10, 10)
-                self.linear2.weight = self.linear1.weight
+        model = nn.Sequential(nn.Linear(10, 10), nn.Linear(10, 10))
+        model[1].weight = model[0].weight
+        max_memory = {0: 600, "cpu": 1000}
+        assert infer_auto_device_map(model, max_memory=max_memory, fallback_allocation=True) == {"": 0}
 
-        model = TiedWeightsModel()
+        # "0.weight" and "1.0.weight" belong to different modules despite the shared suffix.
+        model[1] = nn.Sequential(model[1], nn.Linear(10, 1))
+        model.append(nn.Linear(10, 10))
+        assert infer_auto_device_map(model, max_memory=max_memory) == {"": "cpu"}
 
-        max_memory = {0: 600}
-
-        # With fallback_allocation
+        # Only the untied child fits after reserving space for the largest layer.
         device_map = infer_auto_device_map(model, max_memory=max_memory, fallback_allocation=True)
-        # Check that tied modules are assigned correctly
-        expected_device_map = {"": 0}
-        assert device_map == expected_device_map
+        assert device_map == {"1.1": 0, "0": "cpu", "1.0": "cpu", "2": "cpu"}
 
     def test_infer_auto_device_map_with_fallback_allocation_and_buffers(self):
         # Create a model with buffers
