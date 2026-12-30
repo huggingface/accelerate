@@ -1685,20 +1685,32 @@ class Accelerator:
         # Get old params and canonicalize - we canonicalize to have the mapping easy
         old_named_params = fsdp2_canonicalize_names(self._get_named_parameters(*tuple(result), drop_refs=True))
 
+        optimizers = [obj for obj in result if isinstance(obj, torch.optim.Optimizer)]
+        tied_params = None
+        if optimizers and self.state.fsdp_plugin.cpu_ram_efficient_loading:
+            # Restoring rank 0's ties can leave a newly separate weight out of another rank's optimizer.
+            tied_params = sorted(find_tied_parameters(model))
+            ties_by_rank = gather_object([tied_params])
+            for rank, ties in enumerate(ties_by_rank):
+                if ties != ties_by_rank[0]:
+                    raise ValueError(
+                        f"FSDP2 found different tied parameters across ranks (rank 0: {ties_by_rank[0]}, "
+                        f"rank {rank}: {ties}). Tie the same parameters on every rank before creating the "
+                        "optimizer to avoid skipping updates to some parameter shards."
+                    )
+
         # Swap the optimizer parameters with empty, so `fully_shard` after will not allocate too much memory
-        for obj in result:
-            if isinstance(obj, torch.optim.Optimizer):
-                for param_group in obj.param_groups:
-                    for i, p in enumerate(param_group["params"]):
-                        # We drop a reference to the original param here, so that _move_states_to_device triggers a reallocation
-                        # Keep a key to match each original parameter to its sharded replacement.
-                        param_group["params"][i] = torch.empty(1, dtype=p.dtype, device=p.device)
-                        param_group["params"][i].data_ptr = _get_parameter_id(p)
+        for optimizer in optimizers:
+            for param_group in optimizer.param_groups:
+                for i, p in enumerate(param_group["params"]):
+                    # Drop the original reference but keep a key to match it to its sharded replacement.
+                    param_group["params"][i] = torch.empty(1, dtype=p.dtype, device=p.device)
+                    param_group["params"][i].data_ptr = _get_parameter_id(p)
 
         self._models.append(model)
 
         # Prepare everything FSDP2 related for the model (except AC)
-        model = fsdp2_prepare_model(self, model)
+        model = fsdp2_prepare_model(self, model, tied_params=tied_params)
 
         # Remove the old model from the list
         if len(self._models) > 1 and (self._models[-2] is self._models[-1]):
@@ -1730,9 +1742,8 @@ class Accelerator:
             raise KeyError(f"Parameters missing after FSDP2 wrapping: {missing_params}")
 
         # Update the optimizer parameters
-        for obj in result:
-            if isinstance(obj, torch.optim.Optimizer):
-                fsdp2_switch_optimizer_parameters(obj, mapping)
+        for optimizer in optimizers:
+            fsdp2_switch_optimizer_parameters(optimizer, mapping)
 
         return result
 
