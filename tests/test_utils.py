@@ -28,6 +28,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
+from parameterized import parameterized
+from safetensors.torch import load_file
 from torch import nn
 
 from accelerate.big_modeling import cpu_offload_with_hook
@@ -377,6 +379,102 @@ class UtilsTester(unittest.TestCase):
                 save(model.state_dict(), save_path, safe_serialization=True)
                 assert len(log.records) == 1
                 assert "Removed shared tensor" in log.output[0]
+
+    @parameterized.expand(["disjoint", "overlap", "reshape", "strided", "transpose"])
+    def test_save_safetensor_distinct_views(self, layout):
+        storage = torch.arange(24, dtype=torch.float32)
+        if layout == "disjoint":
+            first, second = storage[:12], storage[12:]
+        elif layout == "overlap":
+            first, second = storage[:16], storage[8:]
+        elif layout == "reshape":
+            first, second = storage.reshape(4, 6), storage[:12]
+        elif layout == "strided":
+            first, second = storage[::2], storage[1::2]
+        else:
+            first, second = storage.reshape(4, 6), storage.reshape(4, 6).transpose(0, 1)
+
+        model = nn.Module()
+        model.register_buffer("first", first)
+        model.register_buffer("second", second)
+        model.register_buffer("first_alias", first)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertLogs(level="WARNING") as log:
+                save(model.state_dict(), save_path, safe_serialization=True)
+            assert len(log.records) == 1
+            assert "Removed shared tensor" in log.output[0]
+            assert "first_alias" in log.output[0]
+            saved = load_file(save_path)
+
+        assert set(saved) == {"first", "second"}
+        assert torch.equal(saved["first"], first.contiguous())
+        assert torch.equal(saved["second"], second.contiguous())
+
+    def test_save_safetensor_vectorized_model(self):
+        model = nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 2))
+        vector = nn.utils.parameters_to_vector(model.parameters()).detach()
+        nn.utils.vector_to_parameters(vector, model.parameters())
+        inputs = torch.randn(3, 4)
+        expected = model(inputs)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertNoLogs(level="WARNING"):
+                save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == set(model.state_dict())
+        restored = nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 2))
+        restored.load_state_dict(saved, strict=True)
+        assert torch.allclose(restored(inputs), expected)
+
+    def test_save_safetensor_flagged_views(self):
+        value = torch.tensor([1 + 2j, 3 - 4j])
+        model = nn.Module()
+        model.register_buffer("value", value)
+        model.register_buffer("conjugate", value.conj())
+        model.register_buffer("imaginary", value.imag)
+        model.register_buffer("conjugate_imaginary", value.conj().imag)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertNoLogs(level="WARNING"):
+                save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == {"value", "conjugate", "imaginary", "conjugate_imaginary"}
+        assert torch.equal(saved["value"], value)
+        assert torch.equal(saved["conjugate"], value.conj())
+        assert torch.equal(saved["imaginary"], value.imag)
+        assert torch.equal(saved["conjugate_imaginary"], value.conj().imag)
+
+    def test_save_safetensor_single_conjugate_resolves_values(self):
+        value = torch.tensor([1 + 2j, 3 - 4j])
+        model = nn.Module()
+        model.register_buffer("conjugate", value.conj())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert torch.equal(saved["conjugate"], value.conj())
+
+    def test_save_safetensor_keeps_empty_buffers(self):
+        model = nn.Module()
+        model.register_buffer("first", torch.empty(0))
+        model.register_buffer("second", torch.empty(0))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_path = os.path.join(tmp_dir, "model.safetensors")
+            with self.assertNoLogs(level="WARNING"):
+                save(model.state_dict(), save_path, safe_serialization=True)
+            saved = load_file(save_path)
+
+        assert set(saved) == {"first", "second"}
+        assert saved["first"].shape == saved["second"].shape == torch.Size([0])
 
     def test_pad_across_processes(self):
         from torch.nested import nested_tensor
