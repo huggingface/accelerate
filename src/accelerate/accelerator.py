@@ -3911,6 +3911,7 @@ class Accelerator:
         """
         Will release all references to the internal objects stored and call the garbage collector. You should call this
         method between two trainings with different models/optimizers. Also will reset `Accelerator.step` to 0.
+        Objects passed explicitly are also removed from the checkpointing registry.
 
         Example:
 
@@ -3928,11 +3929,17 @@ class Accelerator:
             if self.deepspeed_engine_wrapped is not None:
                 self.deepspeed_engine_wrapped.engine.destroy()
             self.deepspeed_engine_wrapped = None
+        released_objects = list(objects)
         objects = release_memory(*objects)
         self._schedulers = []
         self._optimizers = []
         self._models = []
         self._dataloaders = []
+        self._custom_objects = [
+            registered
+            for registered in self._custom_objects
+            if not any(registered is released for released in released_objects)
+        ]
         self.step = 0
         return objects
 
