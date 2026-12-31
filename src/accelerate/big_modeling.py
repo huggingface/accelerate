@@ -707,7 +707,12 @@ def _attach_layerwise_casting_hooks(
     skip_modules_classes: Optional[tuple[type[torch.nn.Module], ...]] = None,
     non_blocking: bool = False,
     _prefix: str = "",
+    _modules_to_cast: Optional[dict[str, torch.nn.Module]] = None,
 ):
+    is_root = _modules_to_cast is None
+    if is_root:
+        _modules_to_cast = {}
+
     if isinstance(skip_modules_pattern, str):
         skip_modules_pattern = (skip_modules_pattern,)
     should_skip = (skip_modules_classes is not None and isinstance(module, skip_modules_classes)) or (
@@ -718,12 +723,7 @@ def _attach_layerwise_casting_hooks(
         return
 
     if isinstance(module, SUPPORTED_PYTORCH_LAYERS_FOR_UPCASTING):
-        logger.debug(f'Applying layerwise casting to layer "{_prefix}"')
-        add_hook_to_module(
-            module,
-            LayerwiseCastingHook(storage_dtype=storage_dtype, compute_dtype=compute_dtype, non_blocking=non_blocking),
-            append=True,
-        )
+        _modules_to_cast[_prefix] = module
         return
 
     for name, submodule in module.named_children():
@@ -736,6 +736,28 @@ def _attach_layerwise_casting_hooks(
             skip_modules_classes,
             non_blocking,
             _prefix=layer_name,
+            _modules_to_cast=_modules_to_cast,
+        )
+
+    if not is_root:
+        return
+
+    # Do not cast layers whose parameters are tied to a layer that is not being cast
+    # (e.g. a tied lm_head skipped via skip_modules_pattern): the casting hook mutates
+    # the shared parameter in-place, leaving the skipped partner outputting storage_dtype.
+    for tied_group in find_tied_parameters(module):
+        owners = {param_name.rpartition(".")[0] for param_name in tied_group}
+        if not owners.issubset(_modules_to_cast):
+            for owner in owners:
+                if _modules_to_cast.pop(owner, None) is not None:
+                    logger.debug(f'Skipping layerwise casting for tied layer "{owner}"')
+
+    for prefix, layer in _modules_to_cast.items():
+        logger.debug(f'Applying layerwise casting to layer "{prefix}"')
+        add_hook_to_module(
+            layer,
+            LayerwiseCastingHook(storage_dtype=storage_dtype, compute_dtype=compute_dtype, non_blocking=non_blocking),
+            append=True,
         )
 
 
