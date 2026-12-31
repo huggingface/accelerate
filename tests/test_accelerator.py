@@ -264,6 +264,43 @@ class AcceleratorTester(AccelerateTestCase):
         assert len(accelerator._schedulers) == 0
         assert len(accelerator._dataloaders) == 0
 
+    @require_non_hpu  # hpu does not support empty_cache
+    def test_free_memory_unregisters_released_custom_objects(self):
+        def make_fold(accelerator):
+            model = torch.nn.Linear(1, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+            model, optimizer = accelerator.prepare(model, optimizer)
+            accelerator.register_for_checkpointing(scheduler)
+            return model, optimizer, scheduler
+
+        accelerator = Accelerator(cpu=True)
+        persistent = torch.optim.lr_scheduler.StepLR(
+            torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1), step_size=1
+        )
+        accelerator.register_for_checkpointing(persistent)
+        model, optimizer, scheduler = make_fold(accelerator)
+        accelerator.free_memory(model, optimizer, scheduler)
+        assert accelerator._custom_objects == [persistent]
+
+        model, optimizer, scheduler = make_fold(accelerator)
+        accelerator.backward(model(torch.ones(1, 1)).sum())
+        optimizer.step()
+        scheduler.step()
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            accelerator.save_state(tmpdirname)
+            custom_checkpoints = [f for f in os.listdir(tmpdirname) if f.startswith("custom_checkpoint_")]
+            assert len(custom_checkpoints) == 2
+
+            resumed = Accelerator(cpu=True)
+            resumed.register_for_checkpointing(persistent)
+            resumed_model, resumed_optimizer, resumed_scheduler = make_fold(resumed)
+            resumed.load_state(tmpdirname)
+            torch.testing.assert_close(resumed_model.weight, model.weight)
+            assert resumed_scheduler.last_epoch == scheduler.last_epoch == 1
+            assert resumed_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"] == 0.05
+
     @require_non_torch_xla
     def test_env_var_device(self):
         """Tests that setting the torch device with ACCELERATE_TORCH_DEVICE overrides default device."""
