@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 import torch
@@ -28,6 +29,8 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from accelerate import Accelerator
+from accelerate.checkpointing import save_accelerator_state
+from accelerate.state import PartialState
 from accelerate.test_utils import (
     DEFAULT_LAUNCH_COMMAND,
     execute_subprocess_async,
@@ -37,6 +40,8 @@ from accelerate.test_utils import (
 )
 from accelerate.test_utils.testing import AccelerateTestCase
 from accelerate.utils import (
+    RNG_STATE_NAME,
+    SCALER_NAME,
     DistributedType,
     ProjectConfiguration,
     get_torch_accelerator_backend,
@@ -408,6 +413,38 @@ class CheckpointTest(AccelerateTestCase):
         env_kwargs = dict(use_safe_tensors=str(self.use_safetensors), omp_num_threads="1")
         with patch_environment(**env_kwargs):
             execute_subprocess_async(cmd)
+
+
+class SaveAcceleratorStateRankTest(AccelerateTestCase):
+    def test_shared_dataloader_and_scaler_files(self):
+        class StatefulLoader:
+            use_stateful_dataloader = True
+            dataset = range(16)
+
+            def state_dict(self):
+                return {"_num_yielded": 4}
+
+        state = PartialState()
+        scaler = torch.amp.GradScaler("cpu")
+        loaders = [StatefulLoader(), StatefulLoader()]
+
+        def check_rank(rank, local_rank, *, save_on_each_node, should_save):
+            state.process_index = rank
+            state.local_process_index = local_rank
+            with tempfile.TemporaryDirectory() as tmpdir:
+                save_accelerator_state(
+                    tmpdir, [], [], [], loaders, rank, step=4, scaler=scaler, save_on_each_node=save_on_each_node
+                )
+                checkpoint = Path(tmpdir)
+                for filename in ("dl_state_dict.bin", "dl_state_dict_1.bin", SCALER_NAME):
+                    assert (checkpoint / filename).is_file() == should_save
+                assert (checkpoint / f"{RNG_STATE_NAME}_{rank}.pkl").is_file()
+
+        check_rank(0, 0, save_on_each_node=False, should_save=True)
+        check_rank(1, 1, save_on_each_node=False, should_save=False)
+        check_rank(2, 0, save_on_each_node=False, should_save=False)
+        check_rank(2, 0, save_on_each_node=True, should_save=True)
+        check_rank(3, 1, save_on_each_node=True, should_save=False)
 
 
 if __name__ == "__main__":
