@@ -131,14 +131,19 @@ def save_accelerator_state(
             dataloader_state_dict_name = "dl_state_dict.bin" if i == 0 else f"dl_state_dict_{i}.bin"
             output_dataloader_state_dict_file = output_dir.joinpath(dataloader_state_dict_name)
             state_dict = dataloader.state_dict()
-            torch.save(state_dict, output_dataloader_state_dict_file)
+            save(
+                state_dict,
+                output_dataloader_state_dict_file,
+                save_on_each_node=save_on_each_node,
+                safe_serialization=False,
+            )
         logger.info(f"Sampler state for dataloader {i} saved in {output_sampler_file}")
 
     # GradScaler state
     if scaler is not None:
         state = scaler.state_dict()
         output_scaler_file = output_dir.joinpath(SCALER_NAME)
-        torch.save(state, output_scaler_file)
+        save(state, output_scaler_file, save_on_each_node=save_on_each_node, safe_serialization=False)
         logger.info(f"Gradient scaler state saved in {output_scaler_file}")
     # Random number generator states
     states = {}
