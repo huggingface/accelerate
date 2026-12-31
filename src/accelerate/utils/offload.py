@@ -33,7 +33,7 @@ def offload_weight(weight, weight_name, offload_folder, index=None):
         # NumPy does not handle any FP8 dtype either, so reinterpret the 1-byte data as int8.
         dtype = str(weight.dtype).split(".")[1]
         weight = weight.view(torch.int8)
-    array = weight.cpu().numpy()
+    array = weight.detach().cpu().numpy()
     tensor_file = os.path.join(offload_folder, f"{weight_name}.dat")
     if index is not None:
         if dtype is None:

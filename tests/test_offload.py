@@ -81,6 +81,15 @@ class OffloadTester(unittest.TestCase):
                 int_dtype = {1: torch.int8, 2: torch.int16, 4: torch.int32}[weight.element_size()]
                 assert torch.equal(weight.view(int_dtype), new_weight.view(int_dtype))
 
+    def test_offload_weight_requires_grad(self):
+        for dtype in (torch.float16, torch.float32, torch.bfloat16):
+            weight = torch.randn(2, 3, dtype=dtype, requires_grad=True)
+            with TemporaryDirectory() as tmp_dir:
+                index = offload_weight(weight, "weight", tmp_dir, {})
+                new_weight = load_offloaded_weight(os.path.join(tmp_dir, "weight.dat"), index["weight"])
+                assert new_weight.dtype == dtype
+                assert torch.equal(weight.detach(), new_weight)
+
     def test_offload_weights_loader(self):
         model = ModelForTest()
         state_dict = model.state_dict()
