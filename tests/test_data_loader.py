@@ -895,16 +895,22 @@ class StatefulDataLoaderTester(AccelerateTestCase):
         assert isinstance(dl_shard.base_dataloader, StatefulDataLoader)
         assert isinstance(dl_dispatcher.base_dataloader, StatefulDataLoader)
 
+    @parameterized.expand([True, False])
     @require_torchdata_stateful_dataloader
-    def test_stateful_dataloader_warns_when_resuming_with_new_batch_size(self):
-        dl = prepare_data_loader(DataLoader(list(range(32)), batch_size=4), use_stateful_dataloader=True)
-        next(iter(dl))
-        state_dict = dl.state_dict()
+    def test_stateful_dataloader_warns_when_resuming_with_new_batch_size(self, prepare):
+        def loader(batch_size):
+            dl = DataLoader(range(32), batch_size=batch_size)
+            if prepare:
+                return prepare_data_loader(dl, use_stateful_dataloader=True)
+            return DataLoaderShard(dl.dataset, batch_sampler=dl.batch_sampler, use_stateful_dataloader=True)
 
-        resumed = prepare_data_loader(DataLoader(list(range(32)), batch_size=8), use_stateful_dataloader=True)
+        dl = loader(4)
+        next(iter(dl))
+        resumed = loader(8)
         with self.assertLogs("accelerate.data_loader", level="WARNING") as logs:
-            resumed.load_state_dict(state_dict)
+            resumed.load_state_dict(dl.state_dict())
         assert "saved with 4" in logs.output[0]
+        assert next(iter(resumed)).tolist() == list(range(8, 16))
 
     @parameterized.expand([0, 2], name_func=parameterized_custom_name_func)
     @require_torchdata_stateful_dataloader
