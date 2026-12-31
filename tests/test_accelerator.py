@@ -264,6 +264,43 @@ class AcceleratorTester(AccelerateTestCase):
         assert len(accelerator._schedulers) == 0
         assert len(accelerator._dataloaders) == 0
 
+    def test_free_memory_unregisters_checkpoint_objects(self):
+        def make_fold(accelerator):
+            model = torch.nn.Linear(1, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+            model, optimizer = accelerator.prepare(model, optimizer)
+            accelerator.register_for_checkpointing(scheduler)
+            return model, optimizer, scheduler
+
+        accelerator = Accelerator(cpu=True)
+        shared_state = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            shared_state.weight.fill_(1)
+        accelerator.register_for_checkpointing(shared_state)
+
+        accelerator.free_memory(*make_fold(accelerator))
+        model, optimizer, scheduler = make_fold(accelerator)
+        accelerator.backward(model(torch.ones(1, 1)).sum())
+        optimizer.step()
+        scheduler.step()
+
+        resumed = Accelerator(cpu=True)
+        resumed_shared_state = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            resumed_shared_state.weight.zero_()
+        resumed.register_for_checkpointing(resumed_shared_state)
+        resumed_model, resumed_optimizer, resumed_scheduler = make_fold(resumed)
+
+        with tempfile.TemporaryDirectory() as checkpoint:
+            accelerator.save_state(checkpoint)
+            resumed.load_state(checkpoint)
+
+        torch.testing.assert_close(resumed_model.weight, model.weight)
+        torch.testing.assert_close(resumed_shared_state.weight, shared_state.weight)
+        assert resumed_scheduler.last_epoch == scheduler.last_epoch == 1
+        assert resumed_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"] == 0.05
+
     @require_non_torch_xla
     def test_env_var_device(self):
         """Tests that setting the torch device with ACCELERATE_TORCH_DEVICE overrides default device."""
