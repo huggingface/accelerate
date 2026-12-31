@@ -1729,6 +1729,14 @@ class Accelerator:
                 )
             raise KeyError(f"Parameters missing after FSDP2 wrapping: {missing_params}")
 
+        # The optimizer of this process would never train the parameters it did not see
+        untied_params = [n for n, p in new_named_params.items() if n not in old_named_params and p.requires_grad]
+        if untied_params and any(isinstance(obj, torch.optim.Optimizer) for obj in result):
+            raise ValueError(
+                f"Parameters {untied_params} are tied on process {self.process_index} but not on the main process. "
+                "To fix, try: Load the model with `tie_word_embeddings=False`."
+            )
+
         # Update the optimizer parameters
         for obj in result:
             if isinstance(obj, torch.optim.Optimizer):
