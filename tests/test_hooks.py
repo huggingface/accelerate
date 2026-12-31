@@ -478,6 +478,55 @@ class HooksModelTester(unittest.TestCase):
         with torch.no_grad():
             _ = test_model(inputs)
 
+    def test_layerwise_upcasting_skips_partially_hooked_tied_weights(self):
+        class TiedProjectionModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(8, 4)
+                self.proj = nn.Linear(4, 4)
+                self.lm_head = nn.Linear(4, 8)
+                self.lm_head.weight = self.embed_tokens.weight
+
+            def forward(self, x):
+                return self.lm_head(self.proj(self.embed_tokens(x)))
+
+        model = TiedProjectionModel()
+        attach_layerwise_casting_hooks(model, storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.float32)
+        self.assertIs(model.embed_tokens.weight, model.lm_head.weight)
+        self.assertEqual(model.embed_tokens.weight.dtype, torch.float32)
+        self.assertEqual(model.lm_head.weight.dtype, torch.float32)
+        self.assertEqual(model.proj.weight.dtype, torch.float8_e4m3fn)
+        with torch.no_grad():
+            out = model(torch.randint(0, 8, (2, 3)))
+        self.assertEqual(out.dtype, torch.float32)
+
+        class TiedLinears(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear1 = nn.Linear(3, 3)
+                self.linear2 = nn.Linear(3, 3)
+                self.linear2.weight = self.linear1.weight
+
+            def forward(self, x):
+                return self.linear2(self.linear1(x))
+
+        both = TiedLinears()
+        attach_layerwise_casting_hooks(both, storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.float32)
+        self.assertIs(both.linear1.weight, both.linear2.weight)
+        self.assertEqual(both.linear1.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(both.linear2.weight.dtype, torch.float8_e4m3fn)
+
+        skipped = TiedLinears()
+        attach_layerwise_casting_hooks(
+            skipped,
+            storage_dtype=torch.float8_e4m3fn,
+            compute_dtype=torch.float32,
+            skip_modules_pattern="linear2",
+        )
+        self.assertIs(skipped.linear1.weight, skipped.linear2.weight)
+        self.assertEqual(skipped.linear1.weight.dtype, torch.float32)
+        self.assertEqual(skipped.linear2.weight.dtype, torch.float32)
+
     def test_cpu_offload_hook_moves_model(self):
         if not torch.cuda.is_available() and not is_xpu_available():
             self.skipTest("CUDA or XPU not available for offload test.")
