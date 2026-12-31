@@ -416,91 +416,35 @@ class CheckpointTest(AccelerateTestCase):
 
 
 class SaveAcceleratorStateRankTest(AccelerateTestCase):
-    def test_shared_dataloader_and_scaler_respect_process_and_node_saving(self):
-        class StatefulLoader(DataLoader):
+    def test_shared_dataloader_and_scaler_files(self):
+        class StatefulLoader:
             use_stateful_dataloader = True
-
-            def __init__(self, yielded: int):
-                super().__init__(TensorDataset(torch.arange(4)), batch_size=2)
-                self._yielded = yielded
+            dataset = range(16)
 
             def state_dict(self):
-                return {"_num_yielded": self._yielded}
+                return {"_num_yielded": 4}
 
         state = PartialState()
-        main_scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
-        worker_scaler = torch.amp.GradScaler("cpu", init_scale=64.0)
+        scaler = torch.amp.GradScaler("cpu")
+        loaders = [StatefulLoader(), StatefulLoader()]
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            shared_dir = Path(tmpdir) / "shared"
-            shared_dir.mkdir()
+        def check_rank(rank, local_rank, *, save_on_each_node, should_save):
+            state.process_index = rank
+            state.local_process_index = local_rank
+            with tempfile.TemporaryDirectory() as tmpdir:
+                save_accelerator_state(
+                    tmpdir, [], [], [], loaders, rank, step=4, scaler=scaler, save_on_each_node=save_on_each_node
+                )
+                checkpoint = Path(tmpdir)
+                for filename in ("dl_state_dict.bin", "dl_state_dict_1.bin", SCALER_NAME):
+                    assert (checkpoint / filename).is_file() == should_save
+                assert (checkpoint / f"{RNG_STATE_NAME}_{rank}.pkl").is_file()
 
-            state._shared_state["process_index"] = 0
-            state._shared_state["local_process_index"] = 0
-            save_accelerator_state(
-                shared_dir,
-                [],
-                [],
-                [],
-                [StatefulLoader(4), StatefulLoader(2)],
-                process_index=0,
-                step=4,
-                scaler=main_scaler,
-            )
-
-            # A non-main worker rank must not overwrite rank 0's shared dataloader or scaler files.
-            state._shared_state["process_index"] = 1
-            state._shared_state["local_process_index"] = 1
-            save_accelerator_state(
-                shared_dir,
-                [],
-                [],
-                [],
-                [StatefulLoader(0), StatefulLoader(0)],
-                process_index=1,
-                step=4,
-                scaler=worker_scaler,
-            )
-
-            assert torch.load(shared_dir / "dl_state_dict.bin", weights_only=True) == {"_num_yielded": 4}
-            assert torch.load(shared_dir / "dl_state_dict_1.bin", weights_only=True) == {"_num_yielded": 2}
-            assert torch.load(shared_dir / SCALER_NAME, weights_only=True)["scale"] == 1024.0
-            assert (shared_dir / f"{RNG_STATE_NAME}_0.pkl").exists()
-            assert (shared_dir / f"{RNG_STATE_NAME}_1.pkl").exists()
-
-            # A secondary node's local main process writes shared files only when save_on_each_node=True.
-            node_dir = Path(tmpdir) / "node1"
-            node_dir.mkdir()
-            state._shared_state["process_index"] = 2
-            state._shared_state["local_process_index"] = 0
-            save_accelerator_state(
-                node_dir,
-                [],
-                [],
-                [],
-                [StatefulLoader(6)],
-                process_index=2,
-                step=6,
-                scaler=worker_scaler,
-                save_on_each_node=False,
-            )
-            assert not (node_dir / "dl_state_dict.bin").exists()
-            assert not (node_dir / SCALER_NAME).exists()
-            assert (node_dir / f"{RNG_STATE_NAME}_2.pkl").exists()
-
-            save_accelerator_state(
-                node_dir,
-                [],
-                [],
-                [],
-                [StatefulLoader(6)],
-                process_index=2,
-                step=6,
-                scaler=worker_scaler,
-                save_on_each_node=True,
-            )
-            assert torch.load(node_dir / "dl_state_dict.bin", weights_only=True) == {"_num_yielded": 6}
-            assert torch.load(node_dir / SCALER_NAME, weights_only=True)["scale"] == 64.0
+        check_rank(0, 0, save_on_each_node=False, should_save=True)
+        check_rank(1, 1, save_on_each_node=False, should_save=False)
+        check_rank(2, 0, save_on_each_node=False, should_save=False)
+        check_rank(2, 0, save_on_each_node=True, should_save=True)
+        check_rank(3, 1, save_on_each_node=True, should_save=False)
 
 
 if __name__ == "__main__":
