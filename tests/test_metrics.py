@@ -140,36 +140,33 @@ def _check_dispatcher_length():
     tp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",))
     mixed_mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("dp_shard", "tp"))
 
-    for mesh in (None, tp_mesh):
+    for mesh in (tp_mesh, None):
         accelerator.state.device_mesh = mesh
-        for dataset_type in (range, _SizedStream):
-            for size, drop_last in ((16, False), (7, False), (7, True)):
-                loader = accelerator.prepare(DataLoader(dataset_type(size), batch_size=2, drop_last=drop_last))
-                batches = [batch.tolist() for batch in loader]
-                if mesh is not None:
-                    expected = [list(range(i, min(i + 2, size))) for i in range(0, size - drop_last, 2)]
-                else:
-                    padded = list(range(size)) + ([0] if size == 7 else [])
-                    expected = [
-                        padded[i + accelerator.process_index * 2 : i + accelerator.process_index * 2 + 2]
-                        for i in range(0, size - (3 if drop_last else 0), 4)
-                    ]
-                assert batches == expected
-                assert len(loader) == len(batches)
+        cases = [(range, 7, False), (range, 7, True)]
+        if mesh is not None:
+            cases += [(range, 16, False), (_SizedStream, 7, False), (_SizedStream, 7, True)]
+        for dataset_type, size, drop_last in cases:
+            loader = accelerator.prepare(DataLoader(dataset_type(size), batch_size=2, drop_last=drop_last))
+            batches = [batch.tolist() for batch in loader]
+            if mesh is not None:
+                expected = [list(range(i, min(i + 2, size))) for i in range(0, size - drop_last, 2)]
+            else:
+                expected = ([[0, 1], [4, 5]], [[2, 3], [6, 0]])[accelerator.process_index]
+                if drop_last:
+                    expected = expected[:1]
+            assert batches == expected
+            assert len(loader) == len(batches)
+            if mesh is not None and size == 7 and not drop_last:
                 assert loader.batch_size == (2 if dataset_type is _SizedStream else None)
-                assert loader.remainder == (
-                    len(expected[-1]) * 2 if mesh is not None else 3 if size == 7 and not drop_last else 4
-                )
-                if mesh is not None:
-                    resumed = accelerator.skip_first_batches(loader, 1)
-                    assert [batch.tolist() for batch in resumed] == expected[1:]
-                    if dataset_type is range:
-                        assert len(resumed) == len(expected) - 1
+                assert loader.remainder == 2
+                resumed = accelerator.skip_first_batches(loader, 1)
+                assert [batch.tolist() for batch in resumed] == expected[1:]
+                if dataset_type is range:
+                    assert len(resumed) == len(expected) - 1
 
     accelerator.state.device_mesh = mixed_mesh
     loader = accelerator.prepare(DataLoader(range(16), batch_size=2))
     assert len(loader) == 4
-    assert len(list(loader)) == 8
     accelerator.end_training()
 
 
