@@ -211,6 +211,68 @@ class FSDP2PeftStateDictTest(AccelerateTestCase):
         assert restored == {0.5}
 
 
+def _fsdp2_load_full_state_dict_dtype_worker(rank, init_file, src_dtype, dst_dtype):
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from accelerate.utils.fsdp_utils import fsdp2_load_full_state_dict
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+
+        class _Mixed(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.empty(4, 4, dtype=dst_dtype))
+                self.register_buffer("buf", torch.zeros(4, dtype=torch.int64))
+
+        model = fully_shard(_Mixed(), mesh=mesh)
+        accelerator = SimpleNamespace(is_main_process=(rank == 0), device=torch.device("cpu"))
+        expected_w = torch.tensor([[1.0, 2.0, 3.0, 4.0]] * 4, dtype=src_dtype)
+        expected_buf = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        full_sd = {"weight": expected_w, "buf": expected_buf} if rank == 0 else {}
+
+        fsdp2_load_full_state_dict(accelerator, model, full_sd, cpu_offload=False)
+
+        local_w = model.weight.to_local().detach()
+        expected_local = expected_w.to(dst_dtype)[rank * 2 : (rank + 1) * 2]
+        assert local_w.dtype == dst_dtype
+        torch.testing.assert_close(local_w, expected_local, rtol=0, atol=0)
+        torch.testing.assert_close(model.buf, expected_buf, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+class FSDP2LoadFullStateDictDtypeTest(AccelerateTestCase):
+    """`fsdp2_load_full_state_dict` must match the broadcast dtype to `sharded_param.dtype` before broadcasting."""
+
+    def test_mismatched_float_dtypes_match_across_ranks(self):
+        import torch.multiprocessing as mp
+
+        for src_dtype, dst_dtype in (
+            (torch.bfloat16, torch.float16),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.bfloat16),
+        ):
+            with self.subTest(src_dtype=src_dtype, dst_dtype=dst_dtype):
+                with tempfile.NamedTemporaryFile(delete=False) as init_handle:
+                    init_file = init_handle.name
+                try:
+                    mp.spawn(
+                        _fsdp2_load_full_state_dict_dtype_worker,
+                        args=(init_file, src_dtype, dst_dtype),
+                        nprocs=2,
+                        join=True,
+                    )
+                finally:
+                    if os.path.exists(init_file):
+                        os.remove(init_file)
+
+
 class FSDP2OptimizerScalerStateTest(AccelerateTestCase):
     """Checkpointing FSDP2 optimizer state must not step the fp16 `GradScaler`."""
 
