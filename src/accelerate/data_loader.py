@@ -177,6 +177,11 @@ class BatchSamplerShard(BatchSampler):
             # Otherwise it depends on the process index.
             return length + 1 if self.process_index < len(self.batch_sampler) % self.num_processes else length
 
+    def set_epoch(self, epoch: int):
+        """Forward the epoch to the wrapped batch sampler if it supports epoch-dependent sampling."""
+        if hasattr(self.batch_sampler, "set_epoch"):
+            self.batch_sampler.set_epoch(epoch)
+
     def __iter__(self):
         return self._iter_with_split() if self.split_batches else self._iter_with_no_split()
 
@@ -1357,6 +1362,11 @@ class SkipBatchSampler(BatchSampler):
     def __init__(self, batch_sampler, skip_batches=0):
         self.batch_sampler = batch_sampler
         self.skip_batches = skip_batches
+
+    def set_epoch(self, epoch: int):
+        """Forward the epoch to the wrapped batch sampler if it supports epoch-dependent sampling."""
+        if hasattr(self.batch_sampler, "set_epoch"):
+            self.batch_sampler.set_epoch(epoch)
 
     def __iter__(self):
         for index, samples in enumerate(self.batch_sampler):
