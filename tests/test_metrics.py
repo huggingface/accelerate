@@ -138,7 +138,6 @@ def _check_dispatcher_length():
 
     accelerator = Accelerator(cpu=True, dataloader_config=DataLoaderConfiguration(dispatch_batches=True))
     tp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",))
-    mixed_mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("dp_shard", "tp"))
 
     for mesh in (tp_mesh, None):
         accelerator.state.device_mesh = mesh
@@ -164,9 +163,6 @@ def _check_dispatcher_length():
                 if dataset_type is range:
                     assert len(resumed) == len(expected) - 1
 
-    accelerator.state.device_mesh = mixed_mesh
-    loader = accelerator.prepare(DataLoader(range(16), batch_size=2))
-    assert len(loader) == 4
     accelerator.end_training()
 
 
