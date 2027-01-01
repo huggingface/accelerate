@@ -978,7 +978,7 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
 
     def __len__(self):
         whole_length = len(self.base_dataloader)
-        if self.split_batches:
+        if self.split_batches or (self.submesh_tp and self.torch_device_mesh.mesh_dim_names == ("tp",)):
             return whole_length
         elif self._drop_last:
             return whole_length // self.state.num_processes

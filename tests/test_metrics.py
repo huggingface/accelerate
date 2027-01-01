@@ -120,3 +120,52 @@ def _check_mesh_gather():
 class MeshGatherForMetricsTester(unittest.TestCase):
     def test_gather_for_metrics_device_mesh(self):
         debug_launcher(_check_mesh_gather, num_processes=4)
+
+
+class _SizedStream(torch.utils.data.IterableDataset):
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        return iter(range(self.size))
+
+
+def _check_dispatcher_length():
+    from accelerate import DataLoaderConfiguration
+
+    accelerator = Accelerator(cpu=True, dataloader_config=DataLoaderConfiguration(dispatch_batches=True))
+    tp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",))
+
+    for mesh in (tp_mesh, None):
+        accelerator.state.device_mesh = mesh
+        cases = [(range, 7, False), (range, 7, True)]
+        if mesh is not None:
+            cases += [(range, 16, False), (_SizedStream, 7, False), (_SizedStream, 7, True)]
+        for dataset_type, size, drop_last in cases:
+            loader = accelerator.prepare(DataLoader(dataset_type(size), batch_size=2, drop_last=drop_last))
+            batches = [batch.tolist() for batch in loader]
+            if mesh is not None:
+                expected = [list(range(i, min(i + 2, size))) for i in range(0, size - drop_last, 2)]
+            else:
+                expected = ([[0, 1], [4, 5]], [[2, 3], [6, 0]])[accelerator.process_index]
+                if drop_last:
+                    expected = expected[:1]
+            assert batches == expected
+            assert len(loader) == len(batches)
+            if mesh is not None and size == 7 and not drop_last:
+                assert loader.batch_size == (2 if dataset_type is _SizedStream else None)
+                assert loader.remainder == 2
+                resumed = accelerator.skip_first_batches(loader, 1)
+                assert [batch.tolist() for batch in resumed] == expected[1:]
+                if dataset_type is range:
+                    assert len(resumed) == len(expected) - 1
+
+    accelerator.end_training()
+
+
+class DispatcherLengthTester(unittest.TestCase):
+    def test_cpu_dispatcher_length(self):
+        debug_launcher(_check_dispatcher_length, num_processes=2)
