@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import math
 import os
 
 import evaluate
@@ -112,6 +113,7 @@ def training_function(config, args):
     if batch_size > MAX_GPU_BATCH_SIZE and accelerator.distributed_type != DistributedType.XLA:
         gradient_accumulation_steps = batch_size // MAX_GPU_BATCH_SIZE
         batch_size = MAX_GPU_BATCH_SIZE
+    accelerator.gradient_accumulation_steps = gradient_accumulation_steps
 
     def collate_fn(examples):
         # On TPU it's best to pad everything to the same length or training will be very slow.
@@ -153,11 +155,16 @@ def training_function(config, args):
     # Instantiate optimizer
     optimizer = AdamW(params=model.parameters(), lr=lr)
 
-    # Instantiate scheduler
+    # The prepared scheduler advances once per process on each optimizer update.
+    steps_per_update = 1 if accelerator.split_batches else accelerator.num_processes
+    batches_per_epoch = len(train_dataloader)
+    if not accelerator.split_batches:
+        batches_per_epoch = math.ceil(batches_per_epoch / accelerator.num_processes)
+    updates_per_epoch = math.ceil(batches_per_epoch / gradient_accumulation_steps)
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer=optimizer,
         num_warmup_steps=100,
-        num_training_steps=(len(train_dataloader) * num_epochs) // gradient_accumulation_steps,
+        num_training_steps=updates_per_epoch * num_epochs * steps_per_update,
     )
 
     # Prepare everything
@@ -194,7 +201,10 @@ def training_function(config, args):
             starting_epoch = resume_step // len(train_dataloader)
             resume_step -= starting_epoch * len(train_dataloader)
 
+        overall_step = starting_epoch * len(train_dataloader) + (resume_step or 0)
+
     # Now we train the model
+    next_checkpoint = None
     for epoch in range(starting_epoch, num_epochs):
         model.train()
         if args.with_tracking:
@@ -205,21 +215,21 @@ def training_function(config, args):
                 active_dataloader = accelerator.skip_first_batches(train_dataloader, resume_step)
             else:
                 active_dataloader = train_dataloader
-            overall_step += resume_step
         else:
             # After the first iteration though, we need to go back to the original dataloader
             active_dataloader = train_dataloader
+        if isinstance(checkpointing_steps, int) and next_checkpoint is None:
+            next_checkpoint = (overall_step // checkpointing_steps + 1) * checkpointing_steps
         for step, batch in enumerate(active_dataloader):
             # We could avoid this line since we set the accelerator with `device_placement=True`.
             batch.to(accelerator.device)
-            outputs = model(**batch)
-            loss = outputs.loss
-            loss = loss / gradient_accumulation_steps
-            # We keep track of the loss at each epoch
-            if args.with_tracking:
-                total_loss += loss.detach().float()
-            accelerator.backward(loss)
-            if step % gradient_accumulation_steps == 0:
+            with accelerator.accumulate(model):
+                outputs = model(**batch)
+                loss = outputs.loss
+                # We keep track of the loss at each epoch
+                if args.with_tracking:
+                    total_loss += loss.detach().float()
+                accelerator.backward(loss)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -228,10 +238,11 @@ def training_function(config, args):
 
             if isinstance(checkpointing_steps, int):
                 output_dir = f"step_{overall_step}"
-                if overall_step % checkpointing_steps == 0:
+                if overall_step >= next_checkpoint and accelerator.sync_gradients:
                     if args.output_dir is not None:
                         output_dir = os.path.join(args.output_dir, output_dir)
                     accelerator.save_state(output_dir)
+                    next_checkpoint = (overall_step // checkpointing_steps + 1) * checkpointing_steps
 
         model.eval()
         for step, batch in enumerate(eval_dataloader):

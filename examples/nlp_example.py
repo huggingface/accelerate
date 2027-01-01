@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import math
 
 import evaluate
 import torch
@@ -126,6 +127,7 @@ def training_function(config, args):
     if batch_size > MAX_GPU_BATCH_SIZE and accelerator.distributed_type != DistributedType.XLA:
         gradient_accumulation_steps = batch_size // MAX_GPU_BATCH_SIZE
         batch_size = MAX_GPU_BATCH_SIZE
+    accelerator.gradient_accumulation_steps = gradient_accumulation_steps
 
     set_seed(seed)
     train_dataloader, eval_dataloader = get_dataloaders(accelerator, batch_size)
@@ -139,11 +141,16 @@ def training_function(config, args):
     # Instantiate optimizer
     optimizer = AdamW(params=model.parameters(), lr=lr)
 
-    # Instantiate scheduler
+    # The prepared scheduler advances once per process on each optimizer update.
+    steps_per_update = 1 if accelerator.split_batches else accelerator.num_processes
+    batches_per_epoch = len(train_dataloader)
+    if not accelerator.split_batches:
+        batches_per_epoch //= accelerator.num_processes
+    updates_per_epoch = math.ceil(batches_per_epoch / gradient_accumulation_steps)
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer=optimizer,
         num_warmup_steps=100,
-        num_training_steps=(len(train_dataloader) * num_epochs) // gradient_accumulation_steps,
+        num_training_steps=updates_per_epoch * num_epochs * steps_per_update,
     )
 
     # Prepare everything
@@ -160,11 +167,10 @@ def training_function(config, args):
         for step, batch in enumerate(train_dataloader):
             # We could avoid this line since we set the accelerator with `device_placement=True`.
             batch.to(accelerator.device)
-            outputs = model(**batch)
-            loss = outputs.loss
-            loss = loss / gradient_accumulation_steps
-            accelerator.backward(loss)
-            if step % gradient_accumulation_steps == 0:
+            with accelerator.accumulate(model):
+                outputs = model(**batch)
+                loss = outputs.loss
+                accelerator.backward(loss)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
