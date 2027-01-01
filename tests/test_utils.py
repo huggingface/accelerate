@@ -57,6 +57,7 @@ from accelerate.utils import (
     get_physical_cpu_count,
     has_offloaded_params,
     is_torch_xla_available,
+    is_triton_available,
     listify,
     model_has_dtensor,
     pad_across_processes,
@@ -99,6 +100,19 @@ def test_gpu_info_without_hip_preserves_nvidia_smi_error():
             get_gpu_info()
         with pytest.raises(FileNotFoundError):
             get_driver_version()
+
+
+@pytest.mark.parametrize("distribution", ["triton-rocm", "pytorch-triton-rocm", "triton"])
+def test_triton_available_on_rocm(tmp_path, monkeypatch, distribution):
+    monkeypatch.setattr(torch.version, "hip", "7.1")
+    monkeypatch.setattr("accelerate.utils.imports.is_xpu_available", lambda: False)
+    monkeypatch.setattr(sys, "path", [str(tmp_path)])
+    monkeypatch.delitem(sys.modules, "triton", raising=False)
+    (tmp_path / "triton.py").touch()
+    info = tmp_path / f"{distribution.replace('-', '_')}-3.6.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Name: {distribution}\nVersion: 3.6.0\n")
+    assert is_triton_available()
 
 
 def test_cuda_p2p_check_does_not_initialize_hip():

@@ -248,6 +248,8 @@ def is_timm_available():
 def is_triton_available():
     if is_xpu_available():
         return _is_package_available("triton", "triton-xpu")
+    if torch.version.hip is not None:
+        return any(_is_package_available("triton", name) for name in ("triton-rocm", "pytorch-triton-rocm", "triton"))
     return _is_package_available("triton")
 
 
