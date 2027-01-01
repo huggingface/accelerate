@@ -273,6 +273,8 @@ class LaunchArgTester(unittest.TestCase):
                 "fsdp1", "FSDP", {"parallelism_config_dp_shard_size": 2}, fsdp_config={"fsdp_version": 1}
             )
             multi = config_flags("multi", "MULTI_GPU", {"parallelism_config_tp_size": 2})
+            single = config_flags("single", "NO", {"parallelism_config_tp_size": 1})
+            megatron = config_flags("megatron", "MEGATRON_LM", {"parallelism_config_tp_size": 2})
 
             cli_env = parallelism_env(validate("--use_deepspeed", "--parallelism_config_sp_size", "2"))
             self.assertEqual((cli_env[enable_key], cli_env["PARALLELISM_CONFIG_SP_SIZE"]), ("true", "2"))
@@ -284,34 +286,48 @@ class LaunchArgTester(unittest.TestCase):
                 with self.subTest(flags=flags):
                     self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
 
-            self.assertFalse(validate(*ds, "--cpu").use_parallelism_config)
+            _, cpu_env = prepare_simple_launcher_cmd_env(validate(*ds, "--cpu"))
+            self.assertNotIn(enable_key, cpu_env)
             for flags in (
                 (*ds, "--cpu", "--use_parallelism_config"),
                 ("--use_parallelism_config",),
+                ("--multi_gpu", "--use_parallelism_config"),
+                (*fsdp2, "--use_parallelism_config"),
                 ("--use_deepspeed", "--parallelism_config_sp_size", "0"),
-                fsdp1,
-                ("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config"),
             ):
                 with self.subTest(flags=flags), self.assertRaises(ValueError):
                     validate(*flags)
 
             for flags in (
                 ("--use_fsdp", "--fsdp_version", "2", "--use_parallelism_config"),
-                (*fsdp2, "--use_parallelism_config"),
+                ("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config"),
             ):
                 with self.subTest(flags=flags):
                     self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
-            for flags in (multi, ("--multi_gpu", "--use_parallelism_config", "--parallelism_config_tp_size", "2")):
+            for flags in (multi, fsdp1, megatron):
                 with self.subTest(flags=flags):
-                    self.assertEqual(parallelism_env(validate(*flags))["PARALLELISM_CONFIG_TP_SIZE"], "2")
+                    self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
+            self.assertTrue(validate(*single).use_parallelism_config)
+            self.assertEqual(parallelism_env(validate("--multi_gpu", "--parallelism_config_sp_size", "0")), {})
+
+            fsdp_args = self.parser.parse_args(["--use_fsdp", "--use_parallelism_config", "test.py"])
+            fsdp_args.fsdp_version = 1
+            with self.assertRaises(ValueError):
+                _validate_launch_command(fsdp_args)
 
             with (
                 patch("accelerate.commands.launch.get_torch_accelerator_backend", return_value=("cuda", torch.cuda)),
                 patch("accelerate.commands.launch.get_distributed_backend", return_value="nccl"),
                 patch.object(torch.cuda, "device_count", return_value=2),
-                self.assertRaises(ValueError),
             ):
-                validate("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config")
+                self.assertEqual(
+                    parallelism_env(validate("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config"))[
+                        enable_key
+                    ],
+                    "true",
+                )
+                with self.assertRaises(ValueError):
+                    validate("--use_parallelism_config")
 
     def test_hyphen(self):
         # Try a little from each cluster
