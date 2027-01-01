@@ -650,6 +650,14 @@ def fsdp2_load_full_state_dict(accelerator, model: torch.nn.Module, full_sd: dic
             if isinstance(full_tensor, DTensor):
                 # Tensor parallelism can leave DTensors in the full state dict; broadcast requires a local tensor.
                 full_tensor = full_tensor.to_local()
+            # Match the destination buffer dtype before broadcasting; non-main ranks allocate sharded_param.dtype.
+            if (
+                full_tensor.dtype != sharded_param.dtype
+                and full_tensor.dtype.is_floating_point
+                and full_tensor.dtype != torch.float8_e4m3fn
+                and sharded_param.dtype.is_floating_point
+            ):
+                full_tensor = full_tensor.to(dtype=sharded_param.dtype)
             full_tensor = full_tensor.contiguous()
         else:
             full_tensor = torch.empty(sharded_param.size(), device=device, dtype=sharded_param.dtype)
