@@ -143,10 +143,13 @@ def training_function(config, args):
 
     # The prepared scheduler advances once per process on each optimizer update.
     steps_per_update = 1 if accelerator.split_batches else accelerator.num_processes
-    updates_per_epoch = math.ceil(len(train_dataloader) / (gradient_accumulation_steps * steps_per_update))
+    batches_per_epoch = len(train_dataloader)
+    if not accelerator.split_batches:
+        batches_per_epoch //= accelerator.num_processes
+    updates_per_epoch = math.ceil(batches_per_epoch / gradient_accumulation_steps)
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer=optimizer,
-        num_warmup_steps=math.ceil(100 / gradient_accumulation_steps),
+        num_warmup_steps=100,
         num_training_steps=updates_per_epoch * num_epochs * steps_per_update,
     )
 
