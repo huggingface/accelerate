@@ -460,6 +460,20 @@ class DataLoaderTester(AccelerateTestCase):
         with pytest.raises(ValueError, match="round multiple"):
             BatchSamplerShard(batch_sampler, 2, 0, split_batches=True)
 
+    def test_iterable_dataset_shard_split_batches_validates_batch_size(self):
+        """
+        Tests that `IterableDatasetShard` rejects a batch size that cannot be split across processes.
+
+        A batch size of 1 with two processes used to slip through and yield no samples at all, and a
+        `None` batch size (as with a custom batch sampler) raised `TypeError` instead of `ValueError`.
+        """
+        dataset = RandomIterableDataset()
+        for batch_size in (1, None):
+            with pytest.raises(ValueError, match="round multiple"):
+                IterableDatasetShard(
+                    dataset, batch_size=batch_size, num_processes=2, process_index=0, split_batches=True
+                )
+
     def check_iterable_dataset_shards(
         self, dataset, seed, batch_size, drop_last=False, num_processes=2, split_batches=False
     ):
