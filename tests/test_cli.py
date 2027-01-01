@@ -298,12 +298,8 @@ class LaunchArgTester(unittest.TestCase):
                 with self.subTest(flags=flags), self.assertRaises(ValueError):
                     validate(*flags)
 
-            for flags in (
-                ("--use_fsdp", "--fsdp_version", "2", "--use_parallelism_config"),
-                ("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config"),
-            ):
-                with self.subTest(flags=flags):
-                    self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
+            fsdp2_env = parallelism_env(validate("--use_fsdp", "--fsdp_version", "2", "--use_parallelism_config"))
+            self.assertEqual(fsdp2_env[enable_key], "true")
             for flags in (multi, fsdp1, megatron):
                 with self.subTest(flags=flags):
                     self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
