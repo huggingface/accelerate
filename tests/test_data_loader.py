@@ -723,13 +723,17 @@ class DataLoaderTester(AccelerateTestCase):
         # `BatchSamplerShard`: `set_epoch` must still reach it
         dataset = list(range(16))
         sampler = SeedableRandomSampler(dataset)
+        batch_sampler = SimpleBatchSampler(
+            sampler, batch_size=2, drop_last=False, generator=torch.Generator(), seed=42
+        )
         dataloader = prepare_data_loader(
-            DataLoader(dataset, batch_size=2, sampler=sampler), num_processes=2, process_index=0
+            DataLoader(dataset, batch_sampler=batch_sampler), num_processes=2, process_index=0
         )
         resumed = skip_first_batches(dataloader, num_batches=1)
         resumed.set_epoch(1)
 
         assert sampler.epoch == 1
+        assert batch_sampler.epoch == 1
 
     def test_skip_first_batches_preserves_configuration(self):
         dataset = list(range(16))
