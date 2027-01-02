@@ -219,6 +219,17 @@ class AccelerateLauncherTester(unittest.TestCase):
         self.assertFalse(args.fsdp_sync_module_states)
         self.assertEqual("path/to/be/accepted", args.deepspeed_config_file)
 
+    def test_validate_launch_command_sagemaker_config(self):
+        """Test that SageMaker configs validate without ClusterConfig-only `parallelism_config`."""
+        parser = launch_command_parser()
+        args = parser.parse_args(["--config_file", str(self.test_config_path / "0_30_0_sagemaker.yaml"), "test.py"])
+        args, defaults, mp_from_config_flag = _validate_launch_command(args)
+        self.assertIsInstance(defaults, SageMakerConfig)
+        self.assertFalse(args.use_parallelism_config)
+        self.assertEqual("fp16", args.mixed_precision)
+        self.assertEqual("no", args.dynamo_backend)
+        self.assertTrue(mp_from_config_flag)
+
 
 class LaunchArgTester(unittest.TestCase):
     """
