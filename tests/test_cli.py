@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import yaml
 from huggingface_hub.utils import GatedRepoError
 
 import accelerate.commands.env as accelerate_env_cmd
@@ -42,7 +44,7 @@ from accelerate.test_utils.testing import (
     run_first,
 )
 from accelerate.utils import TorchDynamoPlugin, patch_environment
-from accelerate.utils.launch import prepare_simple_launcher_cmd_env
+from accelerate.utils.launch import prepare_deepspeed_cmd_env, prepare_multi_gpu_env, prepare_simple_launcher_cmd_env
 
 
 class EnvCommandTester(unittest.TestCase):
@@ -226,6 +228,101 @@ class LaunchArgTester(unittest.TestCase):
     """
 
     parser = launch_command_parser()
+
+    def test_parallelism_config_launch_options(self):
+        def validate(*flags):
+            return _validate_launch_command(self.parser.parse_args([*flags, "--num_processes", "2", "test.py"]))[0]
+
+        def parallelism_env(args):
+            if args.use_deepspeed:
+                args.deepspeed_fields_from_accelerate_config = ""
+                _, env = prepare_deepspeed_cmd_env(args)
+            else:
+                env = prepare_multi_gpu_env(args)
+            return {k: v for k, v in env.items() if k.startswith("PARALLELISM_CONFIG_") or k == enable_key}
+
+        def config_flags(name, distributed_type, parallelism_config=None, **kwargs):
+            config_path = Path(tmp) / f"{name}.yaml"
+            config_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "distributed_type": distributed_type,
+                        "num_machines": 1,
+                        "num_processes": 2,
+                        "parallelism_config": parallelism_config or {},
+                        **kwargs,
+                    }
+                )
+            )
+            return ("--config_file", str(config_path))
+
+        enable_key = "ACCELERATE_USE_PARALLELISM_CONFIG"
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PARALLELISM_CONFIG_") and k != enable_key
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("accelerate.commands.launch.default_config_file", str(Path(tmp) / "missing.yaml")),
+            patch("accelerate.commands.launch.get_distributed_backend", return_value=None),
+        ):
+            ds = config_flags("ds", "DEEPSPEED", {"parallelism_config_sp_size": 2})
+            ds_empty = config_flags("ds_empty", "DEEPSPEED")
+            fsdp2 = config_flags("fsdp2", "FSDP", fsdp_config={"fsdp_version": 2})
+            fsdp1 = config_flags(
+                "fsdp1", "FSDP", {"parallelism_config_dp_shard_size": 2}, fsdp_config={"fsdp_version": 1}
+            )
+            multi = config_flags("multi", "MULTI_GPU", {"parallelism_config_tp_size": 2})
+            single = config_flags("single", "NO", {"parallelism_config_tp_size": 1})
+
+            cli_env = parallelism_env(validate("--use_deepspeed", "--parallelism_config_sp_size", "2"))
+            self.assertEqual((cli_env[enable_key], cli_env["PARALLELISM_CONFIG_SP_SIZE"]), ("true", "2"))
+            self.assertEqual(parallelism_env(validate(*ds)), cli_env)
+            override = parallelism_env(validate(*ds, "--parallelism_config_sp_size", "1"))
+            self.assertEqual(override["PARALLELISM_CONFIG_SP_SIZE"], "1")
+            self.assertEqual(parallelism_env(validate("--use_deepspeed")), {})
+            for flags in (("--use_deepspeed", "--use_parallelism_config"), (*ds_empty, "--use_parallelism_config")):
+                with self.subTest(flags=flags):
+                    self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
+
+            _, cpu_env = prepare_simple_launcher_cmd_env(validate(*ds, "--cpu"))
+            self.assertNotIn(enable_key, cpu_env)
+            for flags in (
+                (*ds, "--cpu", "--use_parallelism_config"),
+                ("--use_parallelism_config",),
+                ("--multi_gpu", "--use_parallelism_config"),
+                (*fsdp2, "--use_parallelism_config"),
+                ("--use_deepspeed", "--parallelism_config_sp_size", "0"),
+            ):
+                with self.subTest(flags=flags), self.assertRaises(ValueError):
+                    validate(*flags)
+
+            fsdp2_env = parallelism_env(validate("--use_fsdp", "--fsdp_version", "2", "--use_parallelism_config"))
+            self.assertEqual(fsdp2_env[enable_key], "true")
+            for flags in (multi, fsdp1):
+                with self.subTest(flags=flags):
+                    self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
+            self.assertTrue(validate(*single).use_parallelism_config)
+            self.assertEqual(parallelism_env(validate("--multi_gpu", "--parallelism_config_sp_size", "0")), {})
+
+            fsdp_args = self.parser.parse_args(["--use_fsdp", "--use_parallelism_config", "test.py"])
+            fsdp_args.fsdp_version = 1
+            with self.assertRaises(ValueError):
+                _validate_launch_command(fsdp_args)
+
+            with (
+                patch("accelerate.commands.launch.get_torch_accelerator_backend", return_value=("cuda", torch.cuda)),
+                patch("accelerate.commands.launch.get_distributed_backend", return_value="nccl"),
+                patch.object(torch.cuda, "device_count", return_value=2),
+            ):
+                self.assertEqual(
+                    parallelism_env(validate("--use_fsdp", "--fsdp_version", "1", "--use_parallelism_config"))[
+                        enable_key
+                    ],
+                    "true",
+                )
+                with self.assertRaises(ValueError):
+                    validate("--use_parallelism_config")
 
     def test_hyphen(self):
         # Try a little from each cluster

@@ -947,7 +947,7 @@ def launch_command_parser(subparsers=None):
         "--parallelism_config_sp_size",
         type=int,
         default=1,
-        help="The number of processese for context parallel training. Defaults to 1 (no context parallelism).",
+        help="The number of processes for sequence parallel training. Defaults to 1 (no sequence parallelism).",
     )
 
     parallelism_config_args.add_argument(
@@ -1259,8 +1259,8 @@ def _validate_launch_command(args):
     if args.multi_gpu and (args.num_processes is not None) and (args.num_processes < 2):
         raise ValueError("You need to use at least 2 processes to use `--multi_gpu`.")
 
-    if (not args.use_fsdp or args.fsdp_version == 1) and args.use_parallelism_config:
-        raise ValueError("You cannot use `--use_parallelism_config` without `--use_fsdp` and `--fsdp_version=2`. ")
+    # Preserve the existing explicit opt-in guard, but resolve DeepSpeed from the config before applying it.
+    invalid_parallelism_config = args.use_parallelism_config and (not args.use_fsdp or args.fsdp_version == 1)
 
     defaults = None
     warned = []
@@ -1297,7 +1297,7 @@ def _validate_launch_command(args):
             args.use_fsdp = defaults.distributed_type == DistributedType.FSDP
             args.use_megatron_lm = defaults.distributed_type == DistributedType.MEGATRON_LM
             args.tpu_use_cluster = defaults.tpu_use_cluster if args.tpu else False
-            args.use_parallelism_config = defaults.parallelism_config != {}
+            args.use_parallelism_config = args.use_parallelism_config or defaults.parallelism_config != {}
         if args.gpu_ids is None:
             if defaults.gpu_ids is not None:
                 args.gpu_ids = defaults.gpu_ids
@@ -1384,6 +1384,14 @@ def _validate_launch_command(args):
         if args.dynamo_backend is None:
             warned.append("\t`--dynamo_backend` was set to a value of `'no'`")
             args.dynamo_backend = "no"
+    if invalid_parallelism_config and (not args.use_deepspeed or args.cpu):
+        raise ValueError("`--use_parallelism_config` requires DeepSpeed or FSDP with `--fsdp_version=2`.")
+    if args.use_deepspeed and not args.cpu:
+        if args.parallelism_config_sp_size < 1:
+            raise ValueError("`parallelism_config_sp_size` must be at least 1.")
+        if args.parallelism_config_sp_size > 1:
+            args.use_parallelism_config = True
+
     if args.debug:
         logger.debug("Running script in debug mode, expect distributed operations to be slightly slower.")
 
