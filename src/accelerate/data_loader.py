@@ -898,6 +898,7 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
             stop_iteration = False
             self._stop_iteration = False
             first_batch = None
+            leftover = None
             next_batch, next_batch_info = self._fetch_batches(main_iterator)
             batch_index = 0
             while not stop_iteration:
@@ -909,6 +910,16 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
                 batch = send_to_device(batch, self.state.device, non_blocking=self._non_blocking)
                 # Broadcast the batch before splitting it.
                 batch = broadcast(batch, from_process=0)
+
+                if leftover is not None:
+                    try:
+                        batch = concatenate([leftover, batch], dim=0)
+                    except RuntimeError:
+                        logger.warning(
+                            f"Dropping {find_batch_size(leftover)} sample(s) that can't be split evenly across processes, "
+                            "nor added to the next batch because the two batches can't be concatenated."
+                        )
+                    leftover = None
 
                 if not self._drop_last and first_batch is None:
                     # We keep at least num processes elements of the first batch to be able to complete the last batch
@@ -935,6 +946,15 @@ class DataLoaderDispatcher(DataLoaderAdapter, DataLoaderStateMixin):
                     # next_batch_info[0] is None when there are no more batches, otherwise we still need to process them.
                     if self._stop_iteration and next_batch_info[0] is None:
                         stop_iteration = True
+
+                num_leftover = observed_batch_size % self.state.num_processes
+                if not stop_iteration and num_leftover != 0 and self.slice_fn is slice_tensors:
+                    # Every worker of an `IterableDataset` can end with an incomplete batch, so this can happen before the
+                    # last batch. Move the samples that can't be split evenly to the next batch instead of losing them.
+                    leftover = slice_tensors(batch, slice(-num_leftover, None))
+                    if batch_size == 0:
+                        first_batch = None
+                        continue
 
                 if not self._drop_last and stop_iteration and observed_batch_size % self.state.num_processes != 0:
                     # If the last batch is not complete, let's add the first batch to it.
