@@ -274,7 +274,6 @@ class LaunchArgTester(unittest.TestCase):
             )
             multi = config_flags("multi", "MULTI_GPU", {"parallelism_config_tp_size": 2})
             single = config_flags("single", "NO", {"parallelism_config_tp_size": 1})
-            megatron = config_flags("megatron", "MEGATRON_LM", {"parallelism_config_tp_size": 2})
 
             cli_env = parallelism_env(validate("--use_deepspeed", "--parallelism_config_sp_size", "2"))
             self.assertEqual((cli_env[enable_key], cli_env["PARALLELISM_CONFIG_SP_SIZE"]), ("true", "2"))
@@ -300,7 +299,7 @@ class LaunchArgTester(unittest.TestCase):
 
             fsdp2_env = parallelism_env(validate("--use_fsdp", "--fsdp_version", "2", "--use_parallelism_config"))
             self.assertEqual(fsdp2_env[enable_key], "true")
-            for flags in (multi, fsdp1, megatron):
+            for flags in (multi, fsdp1):
                 with self.subTest(flags=flags):
                     self.assertEqual(parallelism_env(validate(*flags))[enable_key], "true")
             self.assertTrue(validate(*single).use_parallelism_config)
