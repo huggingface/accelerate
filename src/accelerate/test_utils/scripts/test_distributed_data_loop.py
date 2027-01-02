@@ -31,6 +31,7 @@ from torch.utils.data import (
 )
 
 from accelerate.accelerator import Accelerator, DataLoaderConfiguration
+from accelerate.data_loader import prepare_data_loader
 from accelerate.utils.dataclasses import DistributedType
 
 
@@ -379,11 +380,29 @@ def test_skip_first_batches_preserves_metric_samples(accelerator):
     assert gathered == list(range(4, 10))
 
 
+def test_dispatcher_keeps_samples_of_incomplete_worker_batches(accelerator):
+    # Each of the 3 workers yields the 15 samples and ends with an incomplete batch
+    dataset = DummyIterableDataset(range(15))
+    for split_batches in (False, True):
+        dataloader = prepare_data_loader(
+            DataLoader(dataset, batch_size=4, num_workers=3),
+            accelerator.device,
+            split_batches=split_batches,
+            put_on_device=True,
+            dispatch_batches=True,
+        )
+        gathered = []
+        for batch in dataloader:
+            gathered.extend(accelerator.gather_for_metrics(batch).tolist())
+        assert sorted(gathered) == sorted(3 * list(range(15)))
+
+
 def main():
     accelerator = create_accelerator()
     torch.manual_seed(accelerator.process_index)
 
     test_skip_first_batches_preserves_metric_samples(accelerator)
+    test_dispatcher_keeps_samples_of_incomplete_worker_batches(accelerator)
 
     accelerator.print("Test that even_batches variable ensures uniform batches across processes")
     test_default_ensures_even_batch_sizes()
